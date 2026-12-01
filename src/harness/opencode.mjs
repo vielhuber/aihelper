@@ -80,6 +80,53 @@ async function shutdownServer() {
     clearTimeout(cleanup);
 }
 
+async function prepareWebSearch() {
+    let directory = new URLSearchParams({ 'location[directory]': process.cwd() });
+    let configPath = `/api/config?${directory}`;
+    let config = await read(configPath);
+    let choice = config?.findLast(entry => entry.info?.websearch !== undefined)?.info.websearch;
+
+    async function configured(provider) {
+        // Server readiness precedes application of its web search policy and settings.
+        for (let delay of [0, 150, 300, 600]) {
+            if (delay) await sleep(delay);
+            if (stopping) return false;
+            let plugins = await read(`/api/plugin?${directory}`).catch(() => null);
+            if (
+                !['opencode.config.policy', 'opencode.config.websearch'].every(id =>
+                    plugins?.data.some(plugin => plugin.id === id && plugin.state.status === 'active')
+                )
+            )
+                continue;
+            if (!provider) return true;
+            let providers = await read(`/api/websearch/provider?${directory}`).catch(() => null);
+            if (providers?.data.some(item => item.id === provider)) return true;
+        }
+        return false;
+    }
+
+    if (choice === false) {
+        if (!(await configured())) throw new Error('Could not verify disabled OpenCode web search.');
+        return;
+    }
+    if (choice?.provider && choice.provider !== 'random' && (await configured(choice.provider))) return;
+    if (stopping) return;
+
+    // Inline settings override project config, but not managed settings. Retain the existing inline document.
+    let inline = config?.findLast(entry => entry.type === 'document' && !entry.path)?.info;
+    environment.OPENCODE_CONFIG_CONTENT = JSON.stringify({ ...inline, websearch: false });
+    await shutdownServer();
+    if (stopping) return;
+    await startServer();
+    config = await read(configPath);
+    if (
+        config?.findLast(entry => entry.info?.websearch !== undefined)?.info.websearch !== false ||
+        !(await configured())
+    ) {
+        throw new Error('Could not disable unconfigured OpenCode web search.');
+    }
+}
+
 function reportJob(job, status, cancellation) {
     if (job.status === status && job.cancellation === cancellation && job.reportedDeadline === job.deadline) return;
     job.status = status;
@@ -316,6 +363,7 @@ try {
     // A client may stop while the private server is still starting.
     void followups.catch(() => stop());
     await startServer();
+    await prepareWebSearch();
     if (stopping) throw new Error('OpenCode stopped before submission.');
     await watchRun();
     if (stopping) throw new Error('OpenCode stopped before submission.');
