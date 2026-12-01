@@ -12725,12 +12725,13 @@ abstract class ai_harness extends ai_anthropic
                 kind: 'status'
             );
             while (true) {
-                $stopRequested = $stopDeadline === null && $this->shouldAbort();
+                $abortRequested = $stopDeadline === null && $this->shouldAbort();
+                $stopRequested = $stopDeadline === null && ($abortRequested || ($result->result->stop_requested ?? false));
                 if ($stopRequested) {
-                    $this->aborted = true;
+                    $this->aborted = $this->aborted || $abortRequested;
                     if ($this->requestHarnessStop($pipes)) {
                         $stopDeadline = microtime(true) + self::STOP_GRACE_SECONDS;
-                        $stopReason = 'stopped';
+                        $stopReason = $abortRequested ? 'stopped' : null;
                     }
                 }
                 if (($stopRequested && $stopDeadline === null) ||
@@ -15103,6 +15104,8 @@ class ai_codex extends ai_harness
 
 class ai_opencode extends ai_harness
 {
+    private const REASONING_PREVIEW_BYTES = 32_768;
+
     private const PROVIDER_KEY_VARIABLES = [
         'opencode-go' => 'OPENCODE_API_KEY',
         'synthetic' => 'SYNTHETIC_API_KEY'
@@ -16325,31 +16328,64 @@ class ai_opencode extends ai_harness
             return;
         }
 
-        if (in_array($type, ['text', 'reasoning'], true)) {
+        if ($type === 'reasoning') {
+            $part = $event['part'];
+            $id = $part['id'] ?? $this->stream_reasoning_id ?? 'reasoning-' . bin2hex(random_bytes(8));
+            $text = (string) ($part['text'] ?? '');
+            if (($turn->reasoning_parts[$id] ?? 0) === -1 || $text === '') {
+                return;
+            }
+            $this->stream_text_id = null;
+            if (!isset($part['time']['end'])) {
+                $bytes = ($turn->reasoning_parts[$id] ?? 0) + strlen($text);
+                if ($bytes > self::REASONING_PREVIEW_BYTES) {
+                    $this->handleEvent([
+                        'type' => 'error',
+                        'phase' => 'reasoning',
+                        'error' => [
+                            'type' => 'opencode.reasoning_limit',
+                            'message' => 'OpenCode live reasoning exceeds the stream limit.'
+                        ]
+                    ], $result, $emit);
+                    $turn->stop_requested = true;
+                    $turn->reasoning_parts[$id] = -1;
+                    return;
+                }
+                $turn->reasoning_parts[$id] = $bytes;
+                $this->stream_reasoning_id = $id;
+                $this->emitReasoningEvent(['type' => 'reasoning.delta', 'id' => $id, 'delta' => $text]);
+                return;
+            }
+            $turn->reasoning_parts[$id] = -1;
+            $this->stream_reasoning_id = null;
+            $this->emitReasoningEvent([
+                'type' => 'reasoning.completed',
+                'id' => $id,
+                'preview' => mb_strcut($text, 0, self::REASONING_PREVIEW_BYTES, 'UTF-8'),
+                'truncated' => strlen($text) > self::REASONING_PREVIEW_BYTES,
+                'time' => array_intersect_key($part['time'], ['start' => true, 'end' => true])
+            ]);
+            return;
+        }
+
+        if ($type === 'text') {
             $text = (string) ($event['part']['text'] ?? '');
             if (trim($text) === '') {
                 return;
             }
-            $thinking = $type === 'reasoning';
             $index = $this->content_block_index++;
             $this->emitAnthropicEvent($emit, [
                 'type' => 'content_block_start',
                 'index' => $index,
-                'content_block' => $thinking
-                    ? ['type' => 'thinking', 'thinking' => '']
-                    : ['type' => 'text', 'text' => '', 'id' => $event['part']['id'] ?? null]
+                'content_block' => ['type' => 'text', 'text' => '', 'id' => $event['part']['id'] ?? null]
             ]);
             $this->emitAnthropicEvent($emit, [
                 'type' => 'content_block_delta',
                 'index' => $index,
-                'delta' => $thinking
-                    ? ['type' => 'thinking_delta', 'thinking' => $text]
-                    : ['type' => 'text_delta', 'text' => $text]
+                'delta' => ['type' => 'text_delta', 'text' => $text]
             ]);
             $this->emitAnthropicEvent($emit, ['type' => 'content_block_stop', 'index' => $index]);
-            if (!$thinking) {
-                $result->result->content[] = (object) ['type' => 'text', 'text' => $text];
-            }
+            $result->result->content[] = (object) ['type' => 'text', 'text' => $text];
             return;
         }
 
@@ -16442,7 +16478,7 @@ class ai_opencode extends ai_harness
             $details = $this->openCodeErrorDetails($event, $turn);
             if (
                 $details['source'] !== 'provider' &&
-                ($turn->error->details['source'] ?? null) === 'provider'
+                (($turn->error->details['source'] ?? null) === 'provider' || ($turn->stop_requested ?? false))
             ) {
                 return;
             }

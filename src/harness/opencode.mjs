@@ -23,6 +23,7 @@ let terminalError = false;
 let submissions = Promise.resolve();
 let waiting = [];
 let jobs = new Map();
+let reasoningParts = new Map();
 let jobCheck;
 
 function emit(event) {
@@ -258,7 +259,8 @@ async function cancelGlobalForm(form) {
 async function watchRun() {
     let readiness = setTimeout(() => events.abort(), 5000);
     let response = await request(
-        '/api/event?types=experimental.job.updated&types=shell.exited&types=session.inbox.enqueued&types=form.created',
+        '/api/event?types=experimental.job.updated&types=shell.exited&types=session.inbox.enqueued&types=form.created' +
+            '&types=session.reasoning.started&types=session.reasoning.ended',
         'GET',
         undefined,
         events.signal
@@ -286,6 +288,16 @@ async function watchRun() {
             }
             if (event.type === 'shell.exited') {
                 trackJob(event.data.id).shellExit = event.data;
+            }
+            if (
+                session === event.data.sessionID &&
+                (event.type === 'session.reasoning.started' || event.type === 'session.reasoning.ended')
+            ) {
+                let { assistantMessageID, ordinal } = event.data;
+                let projected = `prt_${assistantMessageID.replace(/^msg_/, '')}_reasoning-${ordinal}`;
+                // OpenCode's CLI changes the ID when it projects a part from the message store.
+                if (!reasoningParts.has(projected))
+                    reasoningParts.set(projected, `prt_${event.id.replace(/^evt_/, '')}`);
             }
         }
     })().catch(() => {});
@@ -392,6 +404,9 @@ try {
                 job.runtime = state.input?.background === true ? Number(state.input.timeout) : 0;
                 void pollJobs();
             }
+        }
+        if (event.type === 'reasoning' && reasoningParts.has(event.part.id)) {
+            event.part.id = reasoningParts.get(event.part.id);
         }
         emit(event);
     });

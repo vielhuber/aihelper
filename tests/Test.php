@@ -6549,7 +6549,11 @@ PHP;
                             $provider,
                             [
                                 'type' => $index === 1 ? 'reasoning' : 'text',
-                                'part' => ['id' => 'part-' . $index, 'text' => $text]
+                                'part' => [
+                                    'id' => 'part-' . $index,
+                                    'text' => $text,
+                                    'time' => ['start' => 100, 'end' => 200]
+                                ]
                             ],
                             $result,
                             $callback
@@ -6604,9 +6608,18 @@ PHP;
             $this->assertNotSame($texts[0]['id'], $texts[2]['id']);
             $this->assertSame([null, null, null], array_column($texts, 'phase'));
             $reasoning = array_values(
-                array_filter($events, fn(array $event): bool => ($event['type'] ?? '') === 'reasoning.delta')
+                array_filter($events, static fn(array $event): bool => str_starts_with($event['type'] ?? '', 'reasoning.'))
             );
-            $this->assertSame(['Thinking'], array_column($reasoning, 'delta'));
+            $this->assertCount(1, $reasoning);
+            if ($name === 'opencode') {
+                $this->assertSame('reasoning.completed', $reasoning[0]['type']);
+                $this->assertSame('part-1', $reasoning[0]['id']);
+                $this->assertSame(['start' => 100, 'end' => 200], $reasoning[0]['time']);
+                $this->assertSame('Thinking', $reasoning[0]['preview']);
+                continue;
+            }
+            $this->assertSame('reasoning.delta', $reasoning[0]['type']);
+            $this->assertSame('Thinking', $reasoning[0]['delta']);
         }
     }
 
