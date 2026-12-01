@@ -3049,6 +3049,14 @@ abstract class aihelper
         return false;
     }
 
+    /**
+     * Whether another attempt can safely submit the same user turn.
+     */
+    protected function retriesWholeRequest(): bool
+    {
+        return true;
+    }
+
     public function ask(?string $prompt = null, mixed $files = null): array
     {
         $this->stream_event_sequence = 0;
@@ -3091,6 +3099,9 @@ abstract class aihelper
                     prev_costs: $return['costs']
                 );
             } catch (\RuntimeException $e) {
+                if (!$this->retriesWholeRequest()) {
+                    throw $e;
+                }
                 if (str_starts_with($e->getMessage(), 'whitespace runaway')) {
                     $this->log('⚠️ caught whitespace runaway — converting to retry: ' . $e->getMessage());
                     $return = [
@@ -3119,6 +3130,9 @@ abstract class aihelper
             ) {
                 $return['response'] = 'No response from provider.';
                 $return['success'] = false;
+            }
+            if (!$this->retriesWholeRequest()) {
+                break;
             }
             $retryResponse = '';
             if ($return['success'] === false && $this->isTransientRequestError($return['response'] ?? '')) {
@@ -9061,8 +9075,21 @@ class ai_anthropic extends aihelper
         $this->log($response?->result ?? null, 'response');
         $this->addCosts($response, $return);
 
+        if ($this->is_harness === true && isset($response->result->background_jobs)) {
+            $return['background_jobs'] = $response->result->background_jobs;
+        }
         if (($response?->result?->error ?? null) !== null) {
             $return['response'] = $this->extractErrorMessage($response) ?? 'Provider request failed.';
+            if ($this->is_harness === true && isset($response->result->error->details)) {
+                $return['error'] = $response->result->error->details;
+                $partial = array_filter(
+                    array_map('trim', array_column((array) ($response->result->content ?? []), 'text')),
+                    static fn(string $text): bool => $text !== ''
+                );
+                if ($partial !== []) {
+                    $return['partial_response'] = implode(PHP_EOL . PHP_EOL, $partial);
+                }
+            }
             return $return;
         }
 
@@ -11726,6 +11753,8 @@ final class HarnessStore
  */
 abstract class ai_harness extends ai_anthropic
 {
+    protected const STOP_GRACE_SECONDS = 10;
+
     protected bool $harness_empty_response_allowed = false;
 
     public ?bool $supports_mcp_remote = false;
@@ -11775,6 +11804,14 @@ abstract class ai_harness extends ai_anthropic
      * prompt may say yes.
      */
     protected function harnessKeepsStdinOpen(): bool
+    {
+        return false;
+    }
+
+    /**
+     * Request native cleanup before terminating a harness process.
+     */
+    protected function requestHarnessStop(array $pipes): bool
     {
         return false;
     }
@@ -12677,6 +12714,8 @@ abstract class ai_harness extends ai_anthropic
         $nativeEventBuffer = '';
         $nativeEventAttempted = false;
         $streamCompleted = false;
+        $stopDeadline = null;
+        $stopReason = null;
         try {
             $this->emitTranscript(
                 id: $harnessTranscriptId,
@@ -12686,13 +12725,19 @@ abstract class ai_harness extends ai_anthropic
                 kind: 'status'
             );
             while (true) {
-                if ($this->shouldAbort()) {
+                $stopRequested = $stopDeadline === null && $this->shouldAbort();
+                if ($stopRequested) {
                     $this->aborted = true;
-                    // ctrl+c first: the cli writes an append-only session file and
-                    // should get the chance to close it before terminateProcess()
-                    // takes the local and the remote side down
-                    @proc_terminate($process, 2);
-                    usleep(500000);
+                    if ($this->requestHarnessStop($pipes)) {
+                        $stopDeadline = microtime(true) + self::STOP_GRACE_SECONDS;
+                        $stopReason = 'stopped';
+                    }
+                }
+                if (($stopRequested && $stopDeadline === null) ||
+                    ($stopDeadline !== null && $drain_until === null && microtime(true) >= $stopDeadline)
+                ) {
+                    proc_terminate($process, SIGINT);
+                    usleep(500_000);
                     $this->terminateProcess($process, $pid);
                     break;
                 }
@@ -12704,7 +12749,7 @@ abstract class ai_harness extends ai_anthropic
                     $this->harness_stdin_open = false;
                     $this->harness_turn_complete_at = microtime(true);
                 }
-                if ($this->harness_turn_complete !== true && $this->harnessSupportsSteering()) {
+                if ($stopDeadline === null && $this->harness_turn_complete !== true && $this->harnessSupportsSteering()) {
                     if ($this->harness_steer_pending === null) {
                         $this->harness_steer_pending = $this->pendingInput();
                     }
@@ -12801,7 +12846,10 @@ abstract class ai_harness extends ai_anthropic
                             $this->binaryName() === 'opencode' &&
                             preg_match('/\blevel=ERROR\b[^\r\n]*\bmessage="stream error"[^\r\n]*\berror\.error="[^"\r\n]*\bGo usage limit exceeded\b/', $errors) === 1
                         ) {
-                            $result->result->error = (object) ['message' => 'OpenCode Go usage limit exceeded.'];
+                            $this->handleEvent([
+                                'type' => 'error',
+                                'error' => ['type' => 'provider.quota_exceeded', 'message' => 'OpenCode Go usage limit exceeded.']
+                            ], $result, $emit);
                             $this->terminateProcess($process, $pid);
                             $exit_code = 1;
                             break 2;
@@ -12876,12 +12924,17 @@ abstract class ai_harness extends ai_anthropic
                     array_filter($this->harness_background_tasks, fn(float $deadline): bool => microtime(true) >= $deadline)
                 );
                 if (
-                    $drain_until === null &&
+                    $stopDeadline === null && $drain_until === null &&
                     ($expiredTasks !== [] ||
                         ($this->harness_background_tasks === [] &&
                             (!$this->harness_turn_complete || !$this->harnessOutlivesTurn()) &&
                             time() - $last_activity_at >= (int) $this->timeout))
                 ) {
+                    if ($this->requestHarnessStop($pipes)) {
+                        $stopDeadline = microtime(true) + self::STOP_GRACE_SECONDS;
+                        $stopReason = $expiredTasks !== [] ? 'job_timeout' : 'inactivity';
+                        continue;
+                    }
                     if ($expiredTasks !== []) {
                         $this->emitTranscript(
                             'background-timeout',
@@ -12950,6 +13003,25 @@ abstract class ai_harness extends ai_anthropic
             $exit_code = $closed;
         }
         $this->harness_exit_code = $exit_code;
+        $startupInterrupted = ($result->result->error->details['type'] ?? null) === 'opencode.startup_interrupted';
+        if ($stopReason !== null && (($result->result->error ?? null) === null || $startupInterrupted)) {
+            $this->handleEvent([
+                'type' => 'error',
+                'phase' => match (true) {
+                    $startupInterrupted => 'startup',
+                    $stopReason === 'job_timeout' => 'background',
+                    default => 'run'
+                },
+                'error' => [
+                    'type' => $this->binaryName() . '.' . $stopReason,
+                    'message' => match ($stopReason) {
+                        'stopped' => $harnessLabel . ' was stopped by the user.',
+                        'job_timeout' => $harnessLabel . ' background job runtime limit reached; cleanup was not confirmed.',
+                        default => $harnessLabel . ' had no activity for ' . $this->timeout . ' seconds; the prompt was not replayed.'
+                    }
+                ]
+            ], $result, $emit);
+        }
         $this->emitTranscript(
             id: $harnessTranscriptId,
             label: '',
@@ -12962,11 +13034,23 @@ abstract class ai_harness extends ai_anthropic
         if (
             $result->result->stop_reason === null &&
             empty($result->result->content) &&
-            ($result->result->error ?? null) === null
+            ($result->result->error ?? null) === null &&
+            !($this->binaryName() === 'opencode' && ($result->result->harness_success ?? false) === true)
         ) {
-            $message = trim($errors) !== '' ? trim($errors) : 'harness exited with code ' . $exit_code;
-            $result->result->error = (object) ['message' => $message];
-            $this->log($message, 'harness failed');
+            if ($this->binaryName() === 'opencode') {
+                $this->handleEvent([
+                    'type' => 'error',
+                    'phase' => 'reconcile',
+                    'error' => [
+                        'type' => 'opencode.delivery_unverified',
+                        'message' => 'OpenCode exited without confirming the turn; the prompt was not replayed.'
+                    ]
+                ], $result, $emit);
+            } else {
+                $message = trim($errors) !== '' ? trim($errors) : 'harness exited with code ' . $exit_code;
+                $result->result->error = (object) ['message' => $message];
+                $this->log($message, 'harness failed');
+            }
         }
 
         $this->harness_empty_response_allowed =
@@ -15024,45 +15108,114 @@ class ai_opencode extends ai_harness
         'synthetic' => 'SYNTHETIC_API_KEY'
     ];
 
-    protected ?string $openCodeMessageId = null;
+    /**
+     * The native runner owns model retries; a second invocation admits a new prompt.
+     */
+    protected function retriesWholeRequest(): bool
+    {
+        return false;
+    }
+
+    /**
+     * Keep only native failure identifiers and timing, not provider payloads.
+     */
+    private function openCodeErrorDetails(array $event, object $turn): array
+    {
+        $error = is_array($event['error'] ?? null) ? $event['error'] : [];
+        $data = is_array($error['data'] ?? null) ? $error['data'] : [];
+        $model = explode('/', (string) $this->model, limit: 2);
+        $type = $error['type'] ?? $error['name'] ?? 'opencode.run';
+        $providerError = str_starts_with($type, 'provider.') || $type === 'APIError';
+        $status = $error['status'] ?? $data['statusCode'] ?? null;
+        $headers = array_change_key_case((array) ($error['responseHeaders'] ?? $data['responseHeaders'] ?? []));
+        $requestId =
+            $error['requestID'] ??
+            $error['requestId'] ??
+            $data['requestID'] ??
+            $data['requestId'] ??
+            $headers['x-request-id'] ??
+            $headers['request-id'] ??
+            null;
+        $phase = $event['phase'] ?? ($providerError ? 'inference' : 'run');
+        return array_filter([
+            'type' => $type,
+            'source' => $providerError ? 'provider' : 'opencode',
+            'provider' => $data['providerID'] ?? (isset($model[1]) ? $model[0] : null),
+            'model' => $data['modelID'] ?? ($model[1] ?? $model[0]),
+            'phase' => $phase,
+            'delivery' => match ($phase) {
+                'startup' => 'not_submitted',
+                'steering' => 'unknown',
+                default => isset($turn->prompt_id) || isset($turn->assistant_id) || $providerError
+                    ? 'accepted'
+                    : 'unknown'
+            },
+            'native_prompt_id' => $phase === 'steering' ? ($event['promptID'] ?? null) : ($turn->prompt_id ?? null),
+            'http_status' => is_int($status) && $status >= 100 && $status <= 599 ? $status : null,
+            'request_id' => is_string($requestId) && preg_match('/^[a-zA-Z0-9._:\/-]{1,200}$/D', $requestId) === 1
+                ? $requestId
+                : null,
+            'retry_attempt' => $event['attempt'] ?? ($turn->retry['retry_attempt'] ?? null),
+            'next_retry_at' => $event['nextRetryAt'] ?? null,
+            'last_scheduled_retry_at' => $event['type'] === 'error' ? ($turn->retry['next_retry_at'] ?? null) : null,
+            'retry_after_ms' => $error['retryAfterMs'] ?? $data['retryAfterMs'] ?? null,
+            'occurred_at' => $event['timestamp'] ?? null
+        ], static fn(mixed $value): bool => $value !== null && $value !== '');
+    }
 
     /**
      * Verify a persisted terminal turn when the CLI omits its final event.
      */
     protected function makeApiCall(?array $args = null): mixed
     {
-        $this->openCodeMessageId = null;
         $this->message_started = false;
         $result = parent::makeApiCall($args);
-        if (($result->result->error ?? null) !== null) {
+        $turn = $result->result;
+        if (isset($turn->background_jobs)) {
+            $turn->background_jobs = array_values($turn->background_jobs);
+            if ($this->stream_response?->result !== null) {
+                $this->stream_response->result->background_jobs = $turn->background_jobs;
+            }
+        }
+        $error = $turn->error ?? null;
+        if ($error !== null && !in_array($error->details['type'] ?? null, ['unknown', 'opencode.delivery_unverified'], strict: true)) {
             return $result;
         }
-        if (!$this->aborted && $this->harness_exit_code === 0 && $result->result->stop_reason === 'end_turn') {
+        $runnerSucceeded =
+            !$this->aborted &&
+            $this->harness_exit_code === 0 &&
+            ($result->result->harness_success ?? false) === true;
+        if ($error === null && $runnerSucceeded && $result->result->stop_reason === 'end_turn') {
+            $this->harness_empty_response_allowed = true;
+            $this->emitTranscript('turn', 'Turn completed', 'completed', null, false, 'status');
             return $result;
         }
         $completion = null;
         if (
             !$this->aborted &&
-            $this->harness_exit_code === 0 &&
-            $this->openCodeMessageId !== null &&
+            (isset($turn->prompt_id) || isset($turn->assistant_id)) &&
             $this->cli_session_id !== null
         ) {
             $session = "'" . str_replace("'", "''", $this->cli_session_id) . "'";
-            $message = "'" . str_replace("'", "''", $this->openCodeMessageId) . "'";
+            $message = "'" . str_replace(search: "'", replace: "''", subject: (string) ($turn->assistant_id ?? '')) . "'";
+            $prompt = "'" . str_replace(search: "'", replace: "''", subject: (string) ($turn->prompt_id ?? '')) . "'";
             $query = <<<SQL
-            WITH answer AS (SELECT seq FROM session_message WHERE session_id = $session AND id = $message),
+            WITH anchor AS (SELECT COALESCE(
+                (SELECT seq FROM session_message WHERE session_id = $session AND id = $prompt AND type = 'user'),
+                (SELECT MAX(seq) FROM session_message WHERE session_id = $session AND type = 'user'
+                    AND seq < (SELECT seq FROM session_message WHERE session_id = $session AND id = $message))
+            ) AS seq),
+            idle AS (SELECT seq, data FROM session_message WHERE session_id = $session AND type = 'idle'
+                AND seq > (SELECT seq FROM anchor) ORDER BY seq LIMIT 1),
             turn AS (
-                SELECT id, type, seq, data FROM session_message WHERE session_id = $session
-                AND seq > (SELECT MAX(seq) FROM session_message WHERE session_id = $session
-                    AND type = 'user' AND seq < (SELECT seq FROM answer))
-                AND seq < COALESCE((SELECT MIN(seq) FROM session_message WHERE session_id = $session
-                    AND type = 'user' AND seq > (SELECT seq FROM answer)), 9223372036854775807)
+                SELECT seq, data FROM session_message WHERE session_id = $session AND type = 'assistant'
+                AND seq > (SELECT seq FROM anchor) AND seq < (SELECT seq FROM idle)
             )
             SELECT json_object(
-                'reason', (SELECT json_extract(data, '$.finish') FROM turn WHERE id = $message AND type = 'assistant'),
-                'completed', (SELECT json_extract(data, '$.time.completed') FROM turn WHERE id = $message),
-                'outcome', (SELECT json_extract(data, '$.outcome') FROM turn WHERE type = 'idle'
-                    AND seq > (SELECT seq FROM answer) ORDER BY seq LIMIT 1),
+                'reason', (SELECT json_extract(data, '$.finish') FROM turn ORDER BY seq DESC LIMIT 1),
+                'completed', (SELECT json_extract(data, '$.time.completed') FROM turn ORDER BY seq DESC LIMIT 1),
+                'outcome', (SELECT json_extract(data, '$.outcome') FROM idle),
+                'error', (SELECT json_extract(data, '$.error') FROM idle),
                 'cost', SUM(COALESCE(json_extract(data, '$.cost'), 0)),
                 'tokens', json_object(
                     'input', SUM(COALESCE(json_extract(data, '$.tokens.input'), 0)),
@@ -15070,7 +15223,7 @@ class ai_opencode extends ai_harness
                     'cache', json_object(
                         'read', SUM(COALESCE(json_extract(data, '$.tokens.cache.read'), 0)),
                         'write', SUM(COALESCE(json_extract(data, '$.tokens.cache.write'), 0)))))
-            FROM turn WHERE type = 'assistant'
+            FROM turn
             SQL;
             if ($this->isRemote()) {
                 $home = $this->cli_session_home ?? $this->cli_auth_home;
@@ -15090,12 +15243,13 @@ class ai_opencode extends ai_harness
                 if ($status === 0) {
                     $completion = json_decode(implode(PHP_EOL, $output), true);
                 }
-            } else {
+            }
+            if (!$this->isRemote()) {
                 $database = self::getOpenCodeDatabasePath($this->cli_session_home ?? $this->cli_auth_home);
                 if ($database !== null) {
                     try {
                         $connection = new \PDO(
-                            'sqlite:' . $database,
+                            'sqlite:file:' . str_replace('%2F', replace: '/', subject: rawurlencode($database)) . '?mode=ro',
                             options: [\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION]
                         );
                         $completion = json_decode((string) $connection->query($query)->fetchColumn(), true);
@@ -15106,8 +15260,10 @@ class ai_opencode extends ai_harness
             }
         }
         if (
+            $error === null &&
+            $runnerSucceeded &&
             ($completion['reason'] ?? null) === 'stop' &&
-            !empty($completion['completed']) &&
+            ($completion['completed'] ?? 0) > 0 &&
             ($completion['outcome'] ?? null) === 'succeeded'
         ) {
             $this->harness_costs = 0.0;
@@ -15117,11 +15273,21 @@ class ai_opencode extends ai_harness
             unset($tokens);
             $this->handleEvent(['type' => 'step_finish', 'part' => $completion], $result, $this->stream_callback);
             $this->harness_empty_response_allowed = true;
-        } else {
+            $this->emitTranscript('turn', 'Turn completed', 'completed', null, false, 'status');
+        }
+        if (!$this->harness_empty_response_allowed && ($error === null || is_array($completion['error'] ?? null))) {
             $this->harness_empty_response_allowed = false;
-            $result->result->error = (object) [
-                'message' => 'OpenCode exited without a verified successful turn; the prompt was not replayed.'
-            ];
+            $this->handleEvent([
+                'type' => 'error',
+                'phase' => is_array($completion['error'] ?? null) ? null : 'reconcile',
+                'error' => $completion['error'] ?? [
+                    'type' => 'opencode.unverified_turn',
+                    'message' => 'OpenCode exited without a verified successful turn; the prompt was not replayed.'
+                ]
+            ], $result, $this->stream_callback);
+        }
+        if (($result->result->error->details ?? null) !== null && isset($completion['outcome'])) {
+            $result->result->error->details['native_outcome'] = $completion['outcome'];
         }
         if ($this->stream === true && ($this->stream_response?->result ?? null) !== null) {
             $this->stream_response->result->stop_reason = $result->result->stop_reason;
@@ -15159,9 +15325,6 @@ class ai_opencode extends ai_harness
                 false,
                 'usage'
             );
-            if (($event['part']['reason'] ?? '') === 'stop') {
-                $this->emitTranscript('turn', 'Turn completed', 'completed', null, false, 'status');
-            }
             return;
         }
         if ($type === 'error') {
@@ -15170,7 +15333,7 @@ class ai_opencode extends ai_harness
                 $turnStarted ? 'turn' : null,
                 'Error',
                 'error',
-                $event['error'] ?? 'Harness error',
+                $event['detail'] ?? 'Harness error',
                 false,
                 $turnStarted ? 'status' : 'error'
             );
@@ -16005,15 +16168,24 @@ class ai_opencode extends ai_harness
     protected function resolveBinary(): ?string
     {
         $binary = parent::resolveBinary();
-        return $binary !== null && $this->harnessSupportsSteering() ? 'node' : $binary;
+        return $binary !== null ? 'node' : null;
     }
 
     /**
-     * Let the bridge accept follow-ups until its native run exits.
+     * Keep the control channel open for Stop even without steering enabled.
      */
     protected function harnessKeepsStdinOpen(): bool
     {
-        return $this->harnessSupportsSteering();
+        return true;
+    }
+
+    /**
+     * Deliver Stop to the private server even across an SSH stdin pipe.
+     */
+    protected function requestHarnessStop(array $pipes): bool
+    {
+        $stop = "{\"stop\":true}\n";
+        return is_resource($pipes[0]) && fwrite($pipes[0], $stop) === strlen($stop);
     }
 
     /**
@@ -16030,21 +16202,17 @@ class ai_opencode extends ai_harness
     protected function harnessInput(string $prompt): string
     {
         $prompt = parent::harnessInput($prompt);
-        return $this->harnessSupportsSteering()
-            ? json_encode(['text' => $prompt], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE) . "\n"
-            : $prompt;
+        return json_encode(['text' => $prompt], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE) . "\n";
     }
 
     protected function buildArgs(): array
     {
-        $args = ['run', '--standalone'];
-        if ($this->harnessSupportsSteering()) {
-            $args = [
-                $this->payloadFile('opencode.mjs', (string) file_get_contents(__DIR__ . '/harness/opencode.mjs')),
-                (string) parent::resolveBinary(),
-                'run'
-            ];
-        }
+        $args = [
+            $this->payloadFile('opencode.mjs', (string) file_get_contents(__DIR__ . '/harness/opencode.mjs')),
+            (string) parent::resolveBinary(),
+            (string) $this->timeout,
+            'run'
+        ];
         if ($this->cli_session_id !== null) {
             $args[] = '--session';
             $args[] = $this->cli_session_id;
@@ -16057,7 +16225,6 @@ class ai_opencode extends ai_harness
             'json',
             '--auto',
             '--thinking',
-            '--print-logs',
             '--log-level',
             'error'
         ]);
@@ -16082,10 +16249,60 @@ class ai_opencode extends ai_harness
     protected function handleEvent(array $event, object $result, ?\Closure $emit): void
     {
         $type = $event['type'] ?? null;
+        $turn = $result->result;
+        if (
+            isset($turn->retry) &&
+            (in_array($type, ['run_complete', 'error'], strict: true) ||
+                ($type === 'step_finish' && in_array($event['part']['reason'] ?? null, ['stop', 'tool-calls'], strict: true)))
+        ) {
+            $failed = $type === 'error';
+            $this->emitTranscript('opencode-retry', 'Model retry', $failed ? 'error' : 'completed', $turn->retry, false, 'status');
+            if (!$failed) {
+                unset($turn->retry);
+            }
+        }
+        if ($type === 'prompt_admitted') {
+            $turn->prompt_id = $event['promptID'];
+            $this->emitHarnessSession($emit, $event['sessionID']);
+            return;
+        }
+        if ($type === 'run_complete') {
+            $turn->harness_success = ($turn->error ?? null) === null;
+            return;
+        }
+        if ($type === 'background_job') {
+            $job = $event['job'];
+            $id = (string) $job['id'];
+            $status = $job['status'];
+            $remaining = $job['remaining_ms'] ?? null;
+            unset($job['remaining_ms']);
+            $turn->background_jobs[$id] = $job;
+            unset($this->harness_background_tasks[$id]);
+            if ($status === 'running') {
+                $this->harness_background_tasks[$id] =
+                    ($remaining === null ? $job['deadline'] / 1000 : microtime(true) + $remaining / 1000) +
+                    self::STOP_GRACE_SECONDS;
+            }
+            $this->emitTranscript(
+                'opencode-job-' . $id,
+                'OpenCode background job',
+                in_array($status, ['running', 'completed'], true) ? $status : 'error',
+                $job,
+                false,
+                'task'
+            );
+            return;
+        }
+        if ($type === 'retry') {
+            $turn->retry = $this->openCodeErrorDetails($event, $turn);
+            $this->emitTranscript('opencode-retry', 'Model retry scheduled', 'running', $turn->retry, false, 'status');
+            return;
+        }
         if ($type === 'step_start') {
-            $this->openCodeMessageId = isset($event['part']['messageID']) ? (string) $event['part']['messageID'] : null;
-            if (!empty($event['sessionID'])) {
-                $sessionId = (string) $event['sessionID'];
+            $turn->stop_reason = null;
+            $turn->assistant_id = $event['part']['messageID'] ?? null;
+            $sessionId = (string) ($event['sessionID'] ?? '');
+            if (!isset($turn->prompt_id) && $sessionId !== '') {
                 $this->log($sessionId, 'harness session');
                 $this->emitHarnessSession($emit, $sessionId);
             }
@@ -16206,7 +16423,6 @@ class ai_opencode extends ai_harness
             if (($event['part']['reason'] ?? null) !== 'stop') {
                 return;
             }
-            $result->result->harness_success = true;
             $result->result->stop_reason = 'end_turn';
             $this->emitAnthropicEvent($emit, [
                 'type' => 'message_delta',
@@ -16223,8 +16439,17 @@ class ai_opencode extends ai_harness
             $message = is_array($error)
                 ? (string) ($error['data']['message'] ?? ($error['message'] ?? ($error['name'] ?? 'OpenCode turn failed')))
                 : (string) ($error ?? 'OpenCode turn failed');
-            $result->result->error = (object) ['message' => $message];
+            $details = $this->openCodeErrorDetails($event, $turn);
+            if (
+                $details['source'] !== 'provider' &&
+                ($turn->error->details['source'] ?? null) === 'provider'
+            ) {
+                return;
+            }
+            $result->result->error = (object) ['message' => $message, 'details' => $details];
+            $result->result->harness_success = false;
             $this->message_started = false;
+            $event = ['type' => 'error', 'detail' => ['message' => $message] + $details];
         }
         $this->emitHarnessLifecycleEvent($event);
     }

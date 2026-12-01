@@ -1143,13 +1143,16 @@ class Test extends \PHPUnit\Framework\TestCase
         $harness = (new \ReflectionClass(\vielhuber\aihelper\ai_opencode::class))->newInstanceWithoutConstructor();
         (new \ReflectionProperty(aihelper::class, 'model'))->setValue($harness, 'opencode-go/glm-5.2');
         (new \ReflectionProperty(aihelper::class, 'effort'))->setValue($harness, 'high');
+        (new \ReflectionProperty(aihelper::class, 'timeout'))->setValue($harness, 5400);
         $args = (new \ReflectionMethod(\vielhuber\aihelper\ai_opencode::class, 'buildArgs'))->invoke($harness);
         $environment = (new \ReflectionMethod(\vielhuber\aihelper\ai_opencode::class, 'harnessEnvironmentOverrides'))->invoke($harness);
 
         $this->assertSame(
-            ['run', '--standalone', '--continue', '--format', 'json', '--auto', '--thinking', '--print-logs', '--log-level', 'error', '--model', 'opencode-go/glm-5.2#high'],
-            $args
+            ['5400', 'run', '--continue', '--format', 'json', '--auto', '--thinking', '--log-level', 'error', '--model', 'opencode-go/glm-5.2#high'],
+            array_slice($args, offset: 2)
         );
+        $this->assertSame('opencode.mjs', basename($args[0]));
+        $this->assertSame('opencode', basename($args[1]));
         $this->assertSame('true', $environment['OPENCODE_DISABLE_CLAUDE_CODE']);
         $this->assertSame('true', $environment['OPENCODE_DISABLE_EXTERNAL_SKILLS']);
     }
@@ -3029,7 +3032,7 @@ class Test extends \PHPUnit\Framework\TestCase
                 $ai = $this->emptyHarnessFixture($provider, $stream);
                 ob_start(static fn(): string => '');
                 try {
-                    $ai->events = [$terminal];
+                    $ai->events = $provider === 'opencode' ? [$terminal, ['type' => 'run_complete']] : [$terminal];
                     $result = $ai->ask('Finish silently.');
                     $this->assertTrue($result['success'], $provider . ': ' . $result['response']);
                     $this->assertSame('', $result['response']);
@@ -3038,7 +3041,7 @@ class Test extends \PHPUnit\Framework\TestCase
                     $ai->events = [];
                     $this->assertFalse($ai->request()['success'], 'A previous completion must not carry over.');
 
-                    $ai->events = [$terminal];
+                    $ai->events = $provider === 'opencode' ? [$terminal, ['type' => 'run_complete']] : [$terminal];
                     $ai->exitCode = 1;
                     $this->assertFalse($ai->request()['success'], 'A failed process must not allow empty success.');
                     $ai->exitCode = 0;
@@ -6083,7 +6086,8 @@ class Test extends \PHPUnit\Framework\TestCase
                         $events = [
                             ['type' => 'step_start', 'sessionID' => 'fixture-session'],
                             ['type' => 'text', 'part' => ['text' => 'Done.']],
-                            ['type' => 'step_finish', 'part' => ['reason' => 'stop']]
+                            ['type' => 'step_finish', 'part' => ['reason' => 'stop']],
+                            ['type' => 'run_complete']
                         ];
                         $output = implode("\n", array_map('json_encode', $events)) . "\n";
                         return ['-r', 'file_put_contents(' . var_export($this->pidFile, true) . ', (string) getmypid()); ' .
