@@ -1379,12 +1379,15 @@ class Test extends \PHPUnit\Framework\TestCase
                         if ($this->scenario === 'aborted-event') {
                             $events[] = ['type' => 'step_finish', 'part' => ['reason' => 'stop']];
                         }
+                        if ($this->scenario !== 'failed-exit') {
+                            $events[] = ['type' => 'run_complete'];
+                        }
                         return [
                             '-r',
                             ($this->isRemote()
                                 ? 'if (hash("sha256", (string) getenv("SYNTHETIC_API_KEY")) !== ' .
                                     var_export(hash('sha256', "remote-fixture-key'\n"), true) .
-                                    ' || stream_get_contents(STDIN) !== "Fixture") { exit(34); } '
+                                    ' || (json_decode((string) fgets(STDIN), true)["text"] ?? null) !== "Fixture") { exit(34); } '
                                 : '') .
                             '$counter = ' .
                             var_export($this->fixtureHome . '/calls', true) .

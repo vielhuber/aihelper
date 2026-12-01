@@ -15173,6 +15173,7 @@ class ai_opencode extends ai_harness
     {
         $this->message_started = false;
         $result = parent::makeApiCall($args);
+        $this->harness_empty_response_allowed = false;
         $turn = $result->result;
         if (isset($turn->background_jobs)) {
             $turn->background_jobs = array_values($turn->background_jobs);
@@ -15203,15 +15204,31 @@ class ai_opencode extends ai_harness
             $message = "'" . str_replace(search: "'", replace: "''", subject: (string) ($turn->assistant_id ?? '')) . "'";
             $prompt = "'" . str_replace(search: "'", replace: "''", subject: (string) ($turn->prompt_id ?? '')) . "'";
             $query = <<<SQL
-            WITH anchor AS (SELECT COALESCE(
-                (SELECT seq FROM session_message WHERE session_id = $session AND id = $prompt AND type = 'user'),
-                (SELECT MAX(seq) FROM session_message WHERE session_id = $session AND type = 'user'
-                    AND seq < (SELECT seq FROM session_message WHERE session_id = $session AND id = $message))
+            WITH admitted AS (
+                SELECT seq FROM session_message WHERE session_id = {$session} AND id = {$prompt} AND type = 'user'
+            ),
+            answer AS (
+                SELECT seq FROM session_message WHERE session_id = {$session} AND id = {$message} AND type = 'assistant'
+            ),
+            anchor AS (SELECT COALESCE(
+                (SELECT seq FROM admitted),
+                (SELECT MAX(seq) FROM session_message WHERE session_id = {$session} AND type = 'user'
+                    AND seq < (SELECT seq FROM answer))
             ) AS seq),
-            idle AS (SELECT seq, data FROM session_message WHERE session_id = $session AND type = 'idle'
-                AND seq > (SELECT seq FROM anchor) ORDER BY seq LIMIT 1),
+            idle AS (
+                SELECT completion.seq, completion.data FROM session_message AS completion
+                WHERE completion.session_id = {$session} AND completion.type = 'idle'
+                AND completion.seq > (SELECT seq FROM anchor)
+                AND (EXISTS (SELECT 1 FROM admitted) OR (
+                    completion.seq > (SELECT seq FROM answer)
+                    AND NOT EXISTS (SELECT 1 FROM session_message AS next_user
+                        WHERE next_user.session_id = {$session} AND next_user.type = 'user'
+                        AND next_user.seq > (SELECT seq FROM answer) AND next_user.seq < completion.seq)
+                ))
+                ORDER BY completion.seq LIMIT 1
+            ),
             turn AS (
-                SELECT seq, data FROM session_message WHERE session_id = $session AND type = 'assistant'
+                SELECT seq, data FROM session_message WHERE session_id = {$session} AND type = 'assistant'
                 AND seq > (SELECT seq FROM anchor) AND seq < (SELECT seq FROM idle)
             )
             SELECT json_object(
@@ -15279,7 +15296,6 @@ class ai_opencode extends ai_harness
             $this->emitTranscript('turn', 'Turn completed', 'completed', null, false, 'status');
         }
         if (!$this->harness_empty_response_allowed && ($error === null || is_array($completion['error'] ?? null))) {
-            $this->harness_empty_response_allowed = false;
             $this->handleEvent([
                 'type' => 'error',
                 'phase' => is_array($completion['error'] ?? null) ? null : 'reconcile',
