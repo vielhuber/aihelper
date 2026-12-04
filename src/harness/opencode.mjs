@@ -24,6 +24,9 @@ let submissions = Promise.resolve();
 let waiting = [];
 let jobs = new Map();
 let reasoningParts = new Map();
+let queuedAutomations = new Set();
+let automationExecutions = new Set();
+let automationInterleaved = false;
 let jobCheck;
 
 function emit(event) {
@@ -259,7 +262,9 @@ async function cancelGlobalForm(form) {
 async function watchRun() {
     let readiness = setTimeout(() => events.abort(), 5000);
     let response = await request(
-        '/api/event?types=experimental.job.updated&types=shell.exited&types=session.inbox.enqueued&types=form.created' +
+        '/api/event?types=experimental.job.updated&types=shell.exited&types=form.created' +
+            '&types=session.inbox.enqueued&types=session.inbox.delivered&types=session.inbox.cancelled' +
+            '&types=session.execution.succeeded&types=session.execution.failed&types=session.execution.interrupted' +
             '&types=session.reasoning.started&types=session.reasoning.ended',
         'GET',
         undefined,
@@ -271,14 +276,31 @@ async function watchRun() {
         for await (let line of lines) {
             if (!line.startsWith('data:')) continue;
             let event = JSON.parse(line.slice(5));
-            if (!prompt && runner && event.type === 'session.inbox.enqueued' && event.data.item.type === 'user') {
-                prompt = { id: event.data.inboxID, created: event.created };
+            if (event.type === 'session.inbox.enqueued' && event.data.item.type === 'user') {
+                if (typeof event.data.item.payload.metadata?.automation?.id === 'string') {
+                    queuedAutomations.add(event.data.inboxID);
+                    continue;
+                }
+                if (prompt || !runner || (session && event.data.sessionID !== session)) continue;
+                prompt = { id: event.data.inboxID, created: event.created, active: false };
                 bindSession(event.data.sessionID);
                 emit({ type: 'prompt_admitted', sessionID: session, promptID: prompt.id });
                 let directory = new URLSearchParams({ 'location[directory]': process.cwd() });
                 void read(`/api/form?${directory}`)
                     .then(result => Promise.all((result?.data ?? []).map(cancelGlobalForm)))
                     .catch(() => {});
+            }
+            if (event.type === 'session.inbox.cancelled') queuedAutomations.delete(event.data.inboxID);
+            if (event.type === 'session.inbox.delivered') {
+                if (queuedAutomations.delete(event.data.inboxID)) automationExecutions.add(event.data.sessionID);
+                if (prompt && event.data.sessionID === session) {
+                    if (event.data.inboxID === prompt.id) prompt.active = true;
+                    if (prompt.active && automationExecutions.has(session)) automationInterleaved = true;
+                }
+            }
+            if (event.type.startsWith('session.execution.')) {
+                automationExecutions.delete(event.data.sessionID);
+                if (prompt && event.data.sessionID === session) prompt.active = false;
             }
             if (runner && event.type === 'form.created' && event.location?.directory === process.cwd()) {
                 void cancelGlobalForm(event.data.form);
@@ -408,7 +430,7 @@ try {
         if (event.type === 'reasoning' && reasoningParts.has(event.part.id)) {
             event.part.id = reasoningParts.get(event.part.id);
         }
-        emit(event);
+        if (!automationInterleaved || !['text', 'reasoning'].includes(event.type)) emit(event);
     });
     let closed = once(runner, 'close');
     runner.stdin.on('error', () => {});
@@ -444,6 +466,12 @@ try {
     }
     if (waiting.length && !stopping && !terminalError) {
         fail('opencode.steering_unsubmitted', 'OpenCode ended before accepting a follow-up.', { phase: 'steering' });
+    }
+    if (automationInterleaved && !terminalError && !stopping) {
+        fail(
+            'opencode.automation_interleaved',
+            'A native OpenCode automation joined this turn; its output is not a verified answer to your prompt.'
+        );
     }
     if (code === 0 && !terminalError && !stopping) {
         emit({ type: 'run_complete' });
