@@ -1,9 +1,53 @@
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
+import { readFileSync } from 'node:fs';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { delimiter, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Readable } from 'node:stream';
 import { setTimeout as sleep } from 'node:timers/promises';
+
+if (process.argv[2] === '--aihelper-client') {
+    let [binary, registration, ...args] = process.argv.slice(3);
+    let environment = process.env;
+    let local =
+        ['service status', 'debug paths', 'mcp add', 'plugin add', 'plugin remove'].includes(
+            args.slice(0, 2).join(' ')
+        ) || ['--help', '-h', '--version', '-v'].includes(args[0]);
+    if (!local) {
+        try {
+            let connection = JSON.parse(readFileSync(registration, 'utf8'));
+            let url = new URL(connection.url);
+            if (
+                url.protocol !== 'http:' ||
+                url.hostname !== '127.0.0.1' ||
+                url.username ||
+                url.password ||
+                typeof connection.password !== 'string' ||
+                connection.password === ''
+            )
+                throw new Error();
+            for (let index = 0; index < args.length && args[index] !== '--'; index++) {
+                let argument = args[index];
+                if (argument === '--standalone' || argument.startsWith('--standalone=')) throw new Error();
+                if (argument !== '--server' && !argument.startsWith('--server=')) continue;
+                let target = argument === '--server' ? args[index + 1] : argument.slice(9);
+                if (new URL(target).href !== url.href) throw new Error();
+                args.splice(index, argument === '--server' ? 2 : 1);
+                index--;
+            }
+            args.unshift('--server', url.href);
+            environment = { ...environment, OPENCODE_PASSWORD: connection.password };
+        } catch {
+            process.stderr.write('OpenCode must use the private aihelper server for this run.\n');
+            process.exit(1);
+        }
+    }
+    let result = spawnSync(binary, args, { env: environment, stdio: 'inherit' });
+    process.exit(result.status ?? 1);
+}
 
 let [binary, timeoutSeconds, ...args] = process.argv.slice(2);
 let requestedSession = args.includes('--session') ? args[args.indexOf('--session') + 1] : undefined;
@@ -15,6 +59,7 @@ let messages = input[Symbol.asyncIterator]();
 let events = new AbortController();
 let server;
 let endpoint;
+let clientDirectory;
 let runner;
 let session;
 let prompt;
@@ -486,9 +531,35 @@ try {
     })();
     // A client may stop while the private server is still starting.
     void followups.catch(() => stop());
+    if (!binary.includes('/')) {
+        binary = execFileSync('/bin/sh', ['-c', 'command -v "$1"', 'sh', binary], { encoding: 'utf8' }).trim();
+    }
+    binary = resolve(binary);
+    clientDirectory = await mkdtemp(join(tmpdir(), 'aihelper-opencode-'));
+    environment.XDG_STATE_HOME = join(clientDirectory, 'state');
+    let registry = join(environment.XDG_STATE_HOME, 'opencode');
+    await mkdir(registry, { recursive: true, mode: 0o700 });
+    let registration = join(registry, 'service.json');
+    let command = [process.execPath, process.argv[1], '--aihelper-client', binary, registration]
+        .map(value => `'${value.replaceAll("'", "'\\''")}'`)
+        .join(' ');
+    await writeFile(join(clientDirectory, 'opencode'), `#!/bin/sh\nexec ${command} "$@"\n`, { mode: 0o700 });
+    await symlink('opencode', join(clientDirectory, 'opencode2'));
+    environment.PATH = [clientDirectory, environment.PATH].filter(Boolean).join(delimiter);
+    if (stopping) throw new Error('OpenCode stopped before submission.');
     await startServer();
     await prepareWebSearch();
     if (stopping) throw new Error('OpenCode stopped before submission.');
+    // Native service discovery also covers clients that invoke the executable directly.
+    let info = await read('/api/info');
+    if (!Number.isInteger(info?.pid) || info.pid <= 0 || typeof info.version !== 'string') throw new Error();
+    await writeFile(
+        registration,
+        JSON.stringify({ url: endpoint.href, pid: info.pid, version: info.version, password }),
+        {
+            mode: 0o600
+        }
+    );
     await watchRun();
     if (stopping) throw new Error('OpenCode stopped before submission.');
     runner = spawn(binary, [...args, '--server', endpoint.href], { env: environment });
@@ -584,5 +655,7 @@ try {
     events.abort();
     input.close();
     process.stdin.destroy();
-    await shutdownServer();
+    await shutdownServer().finally(async () => {
+        if (clientDirectory) await rm(clientDirectory, { recursive: true, force: true });
+    });
 }
