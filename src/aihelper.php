@@ -9078,6 +9078,9 @@ class ai_anthropic extends aihelper
         if ($this->is_harness === true && isset($response->result->background_jobs)) {
             $return['background_jobs'] = $response->result->background_jobs;
         }
+        if ($this->is_harness === true && isset($response->result->native_inputs)) {
+            $return['native_inputs'] = $response->result->native_inputs;
+        }
         if (($response?->result?->error ?? null) !== null) {
             $return['response'] = $this->extractErrorMessage($response) ?? 'Provider request failed.';
             if ($this->is_harness === true && isset($response->result->error->details)) {
@@ -15181,6 +15184,9 @@ class ai_opencode extends ai_harness
                 $this->stream_response->result->background_jobs = $turn->background_jobs;
             }
         }
+        if (isset($turn->native_inputs) && $this->stream_response?->result !== null) {
+            $this->stream_response->result->native_inputs = $turn->native_inputs;
+        }
         $error = $turn->error ?? null;
         if ($error !== null && !in_array($error->details['type'] ?? null, ['unknown', 'opencode.delivery_unverified'], strict: true)) {
             return $result;
@@ -16283,6 +16289,11 @@ class ai_opencode extends ai_harness
         if ($type === 'prompt_admitted') {
             $turn->prompt_id = $event['promptID'];
             $this->emitHarnessSession($emit, $event['sessionID']);
+            return;
+        }
+        if ($type === 'native.input') {
+            $turn->native_inputs[] = $event;
+            $this->emitStreamEvent($event, 'native_input');
             return;
         }
         if ($type === 'run_complete') {

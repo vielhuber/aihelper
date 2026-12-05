@@ -6,6 +6,7 @@ import { Readable } from 'node:stream';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 let [binary, timeoutSeconds, ...args] = process.argv.slice(2);
+let requestedSession = args.includes('--session') ? args[args.indexOf('--session') + 1] : undefined;
 let fallbackRuntime = Number(timeoutSeconds) * 1000;
 let password = randomBytes(32).toString('base64url');
 let environment = { ...process.env, PWD: process.cwd(), OPENCODE_PASSWORD: password };
@@ -24,9 +25,14 @@ let submissions = Promise.resolve();
 let waiting = [];
 let jobs = new Map();
 let reasoningParts = new Map();
-let queuedAutomations = new Set();
-let automationExecutions = new Set();
-let automationInterleaved = false;
+let queuedInputs = new Map();
+let pendingDeliveries = new Map();
+let nativeInputReports = Promise.resolve();
+let acceptingNativeInputs = true;
+let markExecutionEnded;
+let executionEnded = new Promise(resolve => {
+    markExecutionEnded = resolve;
+});
 let jobCheck;
 
 function emit(event) {
@@ -259,30 +265,79 @@ async function cancelGlobalForm(form) {
     await request(`/api/session/global/form/${encodeURIComponent(form.id)}`, 'DELETE').catch(() => {});
 }
 
+function reportNativeInput(delivery) {
+    if (!acceptingNativeInputs) return;
+    let { sessionID, inboxID, payload } = delivery;
+    nativeInputReports = nativeInputReports.then(async () => {
+        if (payload === undefined) {
+            // The delivery may be observed even when admission preceded this subscription.
+            let path = `/api/session/${encodeURIComponent(sessionID)}/message/${encodeURIComponent(inboxID)}`;
+            let message = (await read(path).catch(() => null))?.data;
+            if (message?.id !== inboxID || message.type !== 'user') return;
+            payload = message;
+        }
+        let automation = payload.metadata?.automation;
+        if (typeof automation?.id !== 'string') return;
+        emit({
+            type: 'native.input',
+            id: inboxID,
+            harness: 'opencode',
+            source: 'automation',
+            session_id: sessionID,
+            automation_id: automation.id,
+            automation_name: typeof automation.name === 'string' ? automation.name : undefined,
+            text: payload.text,
+            scope: 'shared_turn',
+            delivered_at: delivery.created,
+            native_event_id: delivery.id
+        });
+    });
+}
+
 async function watchRun() {
     let readiness = setTimeout(() => events.abort(), 5000);
-    let response = await request(
-        '/api/event?types=experimental.job.updated&types=shell.exited&types=form.created' +
-            '&types=session.inbox.enqueued&types=session.inbox.delivered&types=session.inbox.cancelled' +
-            '&types=session.execution.succeeded&types=session.execution.failed&types=session.execution.interrupted' +
-            '&types=session.reasoning.started&types=session.reasoning.ended',
-        'GET',
-        undefined,
-        events.signal
-    ).finally(() => clearTimeout(readiness));
-    if (!response.ok || !response.body) throw new Error('Could not subscribe to OpenCode job status.');
-    let lines = createInterface({ input: Readable.fromWeb(response.body) });
+    let lines;
+    try {
+        let response = await request(
+            '/api/event?types=experimental.job.updated&types=shell.exited&types=form.created' +
+                '&types=session.inbox.enqueued&types=session.inbox.delivered&types=session.inbox.cancelled' +
+                '&types=session.execution.succeeded&types=session.execution.failed&types=session.execution.interrupted' +
+                '&types=session.reasoning.started&types=session.reasoning.ended',
+            'GET',
+            undefined,
+            events.signal
+        );
+        if (!response.ok || !response.body) throw new Error('Could not subscribe to OpenCode job status.');
+        lines = createInterface({ input: Readable.fromWeb(response.body) })[Symbol.asyncIterator]();
+        let connection;
+        do {
+            connection = await lines.next();
+        } while (!connection.done && !connection.value.startsWith('data:'));
+        if (connection.done || JSON.parse(connection.value.slice(5)).type !== 'server.connected') {
+            throw new Error('OpenCode event subscription is not ready.');
+        }
+    } finally {
+        clearTimeout(readiness);
+    }
     (async () => {
         for await (let line of lines) {
             if (!line.startsWith('data:')) continue;
             let event = JSON.parse(line.slice(5));
-            if (event.type === 'session.inbox.enqueued' && event.data.item.type === 'user') {
-                if (typeof event.data.item.payload.metadata?.automation?.id === 'string') {
-                    queuedAutomations.add(event.data.inboxID);
+            let targetSession = session ?? requestedSession;
+            if (event.type === 'session.inbox.enqueued') {
+                let { item, inboxID, sessionID } = event.data;
+                if (targetSession && sessionID !== targetSession) continue;
+                let automation = item.type === 'user' ? item.payload.metadata?.automation : undefined;
+                if (typeof automation?.id === 'string') {
+                    queuedInputs.set(inboxID, {
+                        sessionID,
+                        payload: { text: item.payload.text, metadata: { automation } }
+                    });
                     continue;
                 }
-                if (prompt || !runner || (session && event.data.sessionID !== session)) continue;
-                prompt = { id: event.data.inboxID, created: event.created, active: false };
+                queuedInputs.set(inboxID, null);
+                if (item.type !== 'user' || prompt || !runner) continue;
+                prompt = { id: event.data.inboxID, created: event.created, active: null };
                 bindSession(event.data.sessionID);
                 emit({ type: 'prompt_admitted', sessionID: session, promptID: prompt.id });
                 let directory = new URLSearchParams({ 'location[directory]': process.cwd() });
@@ -290,17 +345,50 @@ async function watchRun() {
                     .then(result => Promise.all((result?.data ?? []).map(cancelGlobalForm)))
                     .catch(() => {});
             }
-            if (event.type === 'session.inbox.cancelled') queuedAutomations.delete(event.data.inboxID);
-            if (event.type === 'session.inbox.delivered') {
-                if (queuedAutomations.delete(event.data.inboxID)) automationExecutions.add(event.data.sessionID);
-                if (prompt && event.data.sessionID === session) {
-                    if (event.data.inboxID === prompt.id) prompt.active = true;
-                    if (prompt.active && automationExecutions.has(session)) automationInterleaved = true;
+            if (event.type === 'session.inbox.cancelled' || event.type === 'session.inbox.delivered') {
+                let { inboxID, sessionID } = event.data;
+                let queued = queuedInputs.get(inboxID);
+                if (queued === undefined || queued?.sessionID === sessionID) {
+                    queuedInputs.set(inboxID, null);
+                    if (
+                        event.type === 'session.inbox.delivered' &&
+                        (!targetSession || sessionID === targetSession) &&
+                        prompt?.active !== false
+                    ) {
+                        let delivered = {
+                            sessionID,
+                            inboxID,
+                            payload: queued?.payload,
+                            created: event.created,
+                            id: event.id
+                        };
+                        if (prompt?.active && sessionID === session) {
+                            reportNativeInput(delivered);
+                        } else {
+                            let pending = pendingDeliveries.get(sessionID) ?? [];
+                            pending.push(delivered);
+                            pendingDeliveries.set(sessionID, pending);
+                        }
+                    }
+                }
+                if (
+                    event.type === 'session.inbox.delivered' &&
+                    prompt?.active === null &&
+                    sessionID === session &&
+                    inboxID === prompt.id
+                ) {
+                    prompt.active = true;
+                    // Inputs delivered before our prompt can still belong to this execution.
+                    for (let delivered of pendingDeliveries.get(session) ?? []) reportNativeInput(delivered);
+                    pendingDeliveries.delete(session);
                 }
             }
             if (event.type.startsWith('session.execution.')) {
-                automationExecutions.delete(event.data.sessionID);
-                if (prompt && event.data.sessionID === session) prompt.active = false;
+                pendingDeliveries.delete(event.data.sessionID);
+                if (prompt?.active && event.data.sessionID === session) {
+                    prompt.active = false;
+                    markExecutionEnded();
+                }
             }
             if (runner && event.type === 'form.created' && event.location?.directory === process.cwd()) {
                 void cancelGlobalForm(event.data.form);
@@ -322,7 +410,9 @@ async function watchRun() {
                     reasoningParts.set(projected, `prt_${event.id.replace(/^evt_/, '')}`);
             }
         }
-    })().catch(() => {});
+    })()
+        .catch(() => {})
+        .finally(markExecutionEnded);
 }
 
 function bindSession(id) {
@@ -430,7 +520,7 @@ try {
         if (event.type === 'reasoning' && reasoningParts.has(event.part.id)) {
             event.part.id = reasoningParts.get(event.part.id);
         }
-        if (!automationInterleaved || !['text', 'reasoning'].includes(event.type)) emit(event);
+        emit(event);
     });
     let closed = once(runner, 'close');
     runner.stdin.on('error', () => {});
@@ -467,12 +557,11 @@ try {
     if (waiting.length && !stopping && !terminalError) {
         fail('opencode.steering_unsubmitted', 'OpenCode ended before accepting a follow-up.', { phase: 'steering' });
     }
-    if (automationInterleaved && !terminalError && !stopping) {
-        fail(
-            'opencode.automation_interleaved',
-            'A native OpenCode automation joined this turn; its output is not a verified answer to your prompt.'
-        );
+    if (prompt?.active && !stopping) {
+        await Promise.race([executionEnded, sleep(2500, undefined, { ref: false })]);
     }
+    acceptingNativeInputs = false;
+    await nativeInputReports;
     if (code === 0 && !terminalError && !stopping) {
         emit({ type: 'run_complete' });
     }

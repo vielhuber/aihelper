@@ -272,6 +272,8 @@ opencode owns inference retries. aihelper never resubmits an accepted or unverif
 
 `setInputCallback()` supplies follow-up text while any of the four harnesses is running; return `null` when no input is waiting. codex uses its app server, claude code its streaming input, opencode its native session steering API and antigravity its ACP server (agy 1.5 or newer).
 
+when an observed native OpenCode automation prompt is delivered into the same execution as the caller's prompt, aihelper reports it as `native.input` and returns the observed inputs in the optional `native_inputs` array (also on failure). `scope: shared_turn` means the response is the output of the shared native execution, not a verified answer to either prompt in isolation. aihelper does not schedule, resubmit or separate these prompts. cancelled and merely queued items are not reported as delivered, and a different native session is not attached to the current response. if admission preceded the subscription but delivery is observed, the bridge reads the delivered message's native metadata. it does not replay missed delivery events or receive independent runs while the bridge is closed.
+
 claude code's tracked background tasks may remain active after a successful turn. aihelper waits for their
 completion notifications and subsequent replies instead of treating their lack of stdout as inactivity.
 each task has an absolute runtime limit: `timeout` seconds, or the longer explicit bash `timeout` (milliseconds).
@@ -400,10 +402,14 @@ data: {"type":"activity.upsert","id":"tool-1","kind":"tool","label":"Read README
 data: {"type":"text.delta","id":"text-a2","delta":"Implemented.","phase":null,"choices":[{"delta":{"content":"Implemented."}}],"seq":5}
 
 data: {"type":"text.phase","id":"text-a2","phase":"final_answer","seq":6}
+
+event: native_input
+data: {"type":"native.input","id":"msg_timer","harness":"opencode","source":"automation","session_id":"ses_a","automation_id":"aut_a","automation_name":"Check status","text":"Check the status.","scope":"shared_turn","delivered_at":1790000000000,"native_event_id":"evt_a","seq":7}
 ```
 
 - for `text.delta` and `reasoning.delta`, append `delta` to the block identified by `id`. render assistant text, including progress messages, visibly in the conversation; only reasoning and activities belong in collapsible details. subsequent tools must not move text into reasoning. read either `delta` or the compatibility field `choices[0].delta.content`, never both.
 - for `reasoning.completed` (opencode), upsert a finished block by `id` using `preview`, `truncated` and native `time.start`/`time.end` (Unix milliseconds). do not append it as a live delta or count it against live-stream limits.
+- for `native.input`, render a distinct native input with its provenance, not assistant text or a caller-submitted prompt. `id` is the native user message ID, `delivered_at` the native delivery timestamp (Unix milliseconds), and `seq` the observed stream order; delivery and assistant output arrive from separate native streams. `automation_name` is optional. the same input objects without `seq` appear in `native_inputs` in the result; do not display them twice. preserve the actual run success or error and label shared-turn output neutrally.
 - text `phase` is `commentary`, `final_answer` or `null` (unknown). codex and the responses api preserve explicit phases. `text.phase` updates metadata on an existing block without appending text. claude code and opencode do not provide this phase; aihelper does not guess it from tool calls, wording or a completed text block. a failed or interrupted run does not turn partial text into a final answer.
 - for `activity.upsert`, insert the block once and update it in place. `detail` is its current snapshot: an object, array, string or `null`. activity `kind`: `tool`, `plan`, `task`, `status`, `usage`, `warning`, `error` or `diagnostic` (stderr). `status`: `running`, `completed` or `error`. `captures_content` remains for compatibility with older consumers; new consumers must not use it to reclassify assistant text.
 - `id` identifies a display block; `seq` orders events within one `ask()`, not schema versions. scope both to the current response. unchanged snapshots and internal token telemetry are omitted; progress updates and errors remain visible.
