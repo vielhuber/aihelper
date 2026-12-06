@@ -1816,6 +1816,25 @@ abstract class aihelper
             $children = $connection->prepare('SELECT id FROM session_v2 WHERE parent_id = :session ORDER BY id');
             $children->execute(['session' => $session_id]);
             $childSessions = $children->fetchAll(\PDO::FETCH_COLUMN);
+            try {
+                $targets = $connection->prepare(
+                    <<<'SQL'
+                    SELECT automation.id AS automation_id, target.id AS target_session_id, automation.status,
+                        automation.run_count
+                    FROM automation
+                    JOIN session_v2 AS target ON target.id = json_extract(automation.action, '$.to.session')
+                        AND target.project_id = automation.project_id
+                    WHERE automation.session_id = :session AND target.id <> automation.session_id
+                        AND json_extract(automation.action, '$.type') = 'prompt'
+                    ORDER BY automation.time_created, automation.id
+                    SQL
+                );
+                $targets->execute(['session' => $session_id]);
+                $automationTargets = $targets->fetchAll(\PDO::FETCH_ASSOC);
+            } catch (\PDOException) {
+                // Older native schemas can expose message history without an automation registry.
+                $automationTargets = null;
+            }
             if ($after_sequence !== 0) {
                 $boundary = $connection->prepare(
                     <<<'SQL'
@@ -1978,6 +1997,7 @@ abstract class aihelper
                 'session_id' => $session_id,
                 'parent_session_id' => $session['parent_id'],
                 'child_session_ids' => $childSessions,
+                'automation_targets' => $automationTargets,
                 'cursor' => $cursor,
                 'turns' => $turns
             ];
