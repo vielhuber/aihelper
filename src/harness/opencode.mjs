@@ -67,6 +67,8 @@ let stopping = false;
 let finished = false;
 let terminalError = false;
 let submissions = Promise.resolve();
+let steeringInputs = new Set();
+let renderedReplies = new Set();
 let waiting = [];
 let jobs = new Map();
 let reasoningParts = new Map();
@@ -502,6 +504,7 @@ function submit(text) {
                 });
             return;
         }
+        steeringInputs.add(id);
         try {
             let response = await request(`${path}/prompt`, 'POST', { id, text, delivery: 'steer' });
             if (response.ok) {
@@ -511,6 +514,7 @@ function submit(text) {
         } catch {
             // The admission response can be lost even after the inbox accepted it.
         }
+        if (stopping) return;
         let inbox = await read(`${path}/inbox`).catch(() => null);
         if (inbox?.data.some(item => item.id === id)) return;
         let delivered = await read(`${path}/message/${id}`).catch(() => null);
@@ -527,6 +531,7 @@ async function stop() {
     if (stopping || finished) return;
     stopping = true;
     if (runner) {
+        await submissions;
         await jobCheck;
         await pollJobs();
         runner.kill('SIGINT');
@@ -545,7 +550,14 @@ try {
         for await (let line of messages) {
             let message = JSON.parse(line);
             if (message.stop) await stop();
-            if (!message.text || stopping || finished) continue;
+            if (!message.text || stopping) continue;
+            if (finished) {
+                if (!terminalError && acceptingNativeInputs)
+                    fail('opencode.steering_unsubmitted', 'OpenCode ended before accepting a follow-up.', {
+                        phase: 'steering'
+                    });
+                continue;
+            }
             if (session) submit(message.text);
             else waiting.push(message.text);
         }
@@ -634,6 +646,9 @@ try {
         }
         if (event.type === 'error') terminalError = true;
         if (event.sessionID) bindSession(event.sessionID);
+        if (event.type === 'step_finish' && typeof event.part?.messageID === 'string') {
+            renderedReplies.add(event.part.messageID);
+        }
         if (event.type === 'background_wait') {
             for (let job of event.jobs) trackJob(job.id).attached ??= Date.now();
             void pollJobs();
@@ -692,6 +707,59 @@ try {
     }
     if (prompt?.active && !stopping) {
         await Promise.race([executionEnded, sleep(2500, undefined, { ref: false })]);
+    }
+    if (code === 0 && !terminalError && !stopping && steeringInputs.size) {
+        // Admission is not completion: a late steer can wake a successor after the CLI settles.
+        let query = 'order=desc';
+        let outcome;
+        let pending = new Set(steeringInputs);
+        try {
+            while (pending.size) {
+                let page = await read(`/api/session/${encodeURIComponent(session)}/message?limit=200&${query}`);
+                if (!page?.data.length) break;
+                for (let message of page.data) {
+                    if (message.type === 'idle') outcome = { message, rendered: true };
+                    if (
+                        message.type === 'assistant' &&
+                        message.finish &&
+                        message.time?.completed !== undefined &&
+                        outcome &&
+                        !renderedReplies.has(message.id)
+                    ) {
+                        outcome.rendered = false;
+                    }
+                    if (message.type !== 'user' || !pending.has(message.id) || !outcome) continue;
+                    if (outcome.message.outcome !== 'succeeded') {
+                        terminalError = true;
+                        emit({
+                            type: 'error',
+                            phase: 'steering',
+                            promptID: message.id,
+                            error: outcome.message.error ?? {
+                                type: 'opencode.steering_interrupted',
+                                message: 'OpenCode did not complete the follow-up.'
+                            }
+                        });
+                        break;
+                    }
+                    if (outcome.rendered) pending.delete(message.id);
+                }
+                if (terminalError || !page.cursor?.next || page.data.some(message => message.id === prompt?.id)) break;
+                query = `cursor=${encodeURIComponent(page.cursor.next)}`;
+            }
+        } catch {
+            // A lost history response cannot confirm a distinct native execution.
+        }
+        if (pending.size && !terminalError) {
+            fail(
+                'opencode.steering_unverified',
+                'OpenCode did not confirm completion of the follow-up; it was not replayed.',
+                {
+                    phase: 'steering',
+                    promptID: pending.values().next().value
+                }
+            );
+        }
     }
     acceptingNativeInputs = false;
     await nativeInputReports;

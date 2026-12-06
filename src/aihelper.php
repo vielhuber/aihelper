@@ -15401,7 +15401,11 @@ class ai_opencode extends ai_harness
             }
         }
         $error = $turn->error ?? null;
-        if ($error !== null && !in_array($error->details['type'] ?? null, ['unknown', 'opencode.delivery_unverified'], strict: true)) {
+        if (
+            $error !== null &&
+            (($error->details['phase'] ?? null) === 'steering' ||
+                !in_array($error->details['type'] ?? null, ['unknown', 'opencode.delivery_unverified'], strict: true))
+        ) {
             return $result;
         }
         $runnerSucceeded =
