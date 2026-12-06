@@ -4,7 +4,7 @@ import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { delimiter, join, resolve } from 'node:path';
+import { delimiter, isAbsolute, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Readable } from 'node:stream';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -59,6 +59,7 @@ let messages = input[Symbol.asyncIterator]();
 let events = new AbortController();
 let server;
 let endpoint;
+let profileLock;
 let clientDirectory;
 let runner;
 let session;
@@ -114,15 +115,40 @@ async function read(path) {
 }
 
 async function startServer() {
-    server = spawn(binary, ['serve', '--stdio', '--hostname', '127.0.0.1', '--port', '0'], { env: environment });
+    // Keep the lease in the native server process, even if its bridge exits unexpectedly.
+    server = spawn(
+        'flock',
+        [
+            '--nonblock',
+            '--no-fork',
+            '--conflict-exit-code',
+            '75',
+            profileLock,
+            binary,
+            'serve',
+            '--stdio',
+            '--hostname',
+            '127.0.0.1',
+            '--port',
+            '0'
+        ],
+        { env: environment }
+    );
     server.stderr.pipe(process.stderr);
     let output = createInterface({ input: server.stdout });
+    let ready = false;
     let [line] = await Promise.race([
         once(output, 'line', { signal: AbortSignal.timeout(5000) }),
-        once(server, 'close').then(() => {
+        once(server, 'close').then(([code]) => {
+            if (!ready && code === 75) {
+                fail('opencode.profile_busy', 'An aihelper OpenCode server already owns this profile.', {
+                    phase: 'startup'
+                });
+            }
             throw new Error('OpenCode server exited before readiness.');
         })
     ]);
+    ready = true;
     endpoint = new URL(JSON.parse(line).url);
     if (endpoint.protocol !== 'http:' || endpoint.hostname !== '127.0.0.1') {
         throw new Error('Invalid loopback endpoint.');
@@ -569,6 +595,15 @@ try {
         binary = execFileSync('/bin/sh', ['-c', 'command -v "$1"', 'sh', binary], { encoding: 'utf8' }).trim();
     }
     binary = resolve(binary);
+    let profile = execFileSync(binary, ['debug', 'paths', 'data'], {
+        env: environment,
+        encoding: 'utf8',
+        timeout: 5000
+    }).trim();
+    if (!isAbsolute(profile)) throw new Error('Invalid OpenCode data directory.');
+    await mkdir(profile, { recursive: true, mode: 0o700 });
+    profileLock = join(profile, '.aihelper-server.lock');
+    await writeFile(profileLock, '', { flag: 'a', mode: 0o600 });
     clientDirectory = await mkdtemp(join(tmpdir(), 'aihelper-opencode-'));
     environment.XDG_STATE_HOME = join(clientDirectory, 'state');
     let registry = join(environment.XDG_STATE_HOME, 'opencode');
