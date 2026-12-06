@@ -193,6 +193,10 @@ function reportJob(job, status, cancellation) {
         job: {
             id: job.id,
             kind: job.kind ?? 'unknown',
+            session_id: job.owner?.sessionID,
+            child_session_id: job.owner?.childSessionID,
+            shell_id: job.owner?.shellID,
+            started_at: job.owner?.time.started,
             status,
             deadline: job.deadline,
             remaining_ms: status === 'running' ? Math.max(0, job.deadline - Date.now()) : undefined,
@@ -219,6 +223,7 @@ async function checkJobs() {
     let candidates = [...jobs.values()].filter(job => !job.status || job.status === 'running');
     if (
         !session ||
+        prompt?.active === null ||
         !candidates.some(
             job =>
                 job.attached ||
@@ -234,17 +239,18 @@ async function checkJobs() {
             let current = active?.find(info => info.id === job.id);
             let info = job.native?.status === 'running' ? (current ?? job.native) : (job.native ?? current);
             // An attached ID is ours only when observed on the private server or named by our shell call.
-            if (prompt && info && info.time.started < prompt.created) {
+            if (prompt && info && info.time.started < (prompt.deliveredAt ?? prompt.created)) {
                 delete job.attached;
                 return;
             }
-            if (prompt && current && job.native) job.attached ??= Date.now();
+            if (prompt?.active && current && job.native) job.attached ??= Date.now();
             if (!job.attached) return;
             if (!info || !(job.native || (job.runtime !== undefined && info.sessionID === session))) {
                 if (finished || Date.now() - job.attached >= 4000) reportJob(job, 'lost', 'unconfirmed');
                 return;
             }
             job.kind = info.kind;
+            job.owner = info;
             job.deadline = info.time.started + (job.runtime || fallbackRuntime);
             let shell = info.shellID
                 ? (job.shellExit ??
@@ -659,14 +665,15 @@ try {
     await submissions;
     await jobCheck;
     await pollJobs();
-    let owned = [...jobs.values()].filter(job => job.attached);
     for (
         let settleBy = Date.now() + 4000;
-        owned.some(job => job.kind && (!job.status || job.status === 'running')) && Date.now() < settleBy;
+        [...jobs.values()].some(job => job.attached && job.kind && (!job.status || job.status === 'running')) &&
+        Date.now() < settleBy;
     ) {
         await sleep(200);
         await pollJobs();
     }
+    let owned = [...jobs.values()].filter(job => job.attached);
     for (let job of owned) {
         if (!job.status || job.status === 'running') reportJob(job, job.cancelReason ?? 'lost', 'unconfirmed');
     }
