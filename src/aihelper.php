@@ -12350,8 +12350,8 @@ abstract class ai_harness extends ai_anthropic
             $name;
         // a name may carry a subdirectory, so the parent is what has to exist
         $dir = dirname($path);
-        $cache_key = $path . ':' . md5($content);
-        if (isset($this->payload_files[$cache_key])) {
+        $contentHash = hash('sha256', $content);
+        if (($this->payload_files[$path] ?? null) === $contentHash) {
             return $path;
         }
         // an mcp config carries bearer tokens, so nothing here may be world readable
@@ -12363,7 +12363,7 @@ abstract class ai_harness extends ai_anthropic
                 throw new \RuntimeException('harness: failed to write ' . $path);
             }
             chmod($path, 0600);
-            $this->payload_files[$cache_key] = true;
+            $this->payload_files[$path] = $contentHash;
             return $path;
         }
         $this->remoteCommand(
@@ -12371,7 +12371,7 @@ abstract class ai_harness extends ai_anthropic
             $content,
             'transfer ' . $name
         );
-        $this->payload_files[$cache_key] = true;
+        $this->payload_files[$path] = $contentHash;
         return $path;
     }
 
