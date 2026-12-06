@@ -12960,6 +12960,13 @@ abstract class ai_harness extends ai_anthropic
                         $stopReason = $abortRequested ? 'stopped' : null;
                     }
                 }
+                if ($stopDeadline !== null && ($result->result->harness_stop_wait ?? false)) {
+                    unset($result->result->harness_stop_wait);
+                    $stopDeadline = max(
+                        $stopDeadline,
+                        microtime(true) + (int) $this->timeout + self::STOP_GRACE_SECONDS
+                    );
+                }
                 if (($stopRequested && $stopDeadline === null) ||
                     ($stopDeadline !== null && $drain_until === null && microtime(true) >= $stopDeadline)
                 ) {
@@ -15366,34 +15373,42 @@ class ai_opencode extends ai_harness
             $headers['request-id'] ??
             null;
         $phase = $event['phase'] ?? ($providerError ? 'inference' : 'run');
-        return array_filter([
-            'type' => $type,
-            'source' => $providerError ? 'provider' : 'opencode',
-            'provider' => $data['providerID'] ?? (isset($model[1]) ? $model[0] : null),
-            'model' => $data['modelID'] ?? ($model[1] ?? $model[0]),
-            'phase' => $phase,
-            'delivery' => match ($phase) {
-                'startup' => 'not_submitted',
-                'steering' => 'unknown',
-                default => isset($turn->prompt_id) || isset($turn->assistant_id) || $providerError
-                    ? 'accepted'
-                    : 'unknown'
-            },
-            'native_prompt_id' => $phase === 'steering' ? ($event['promptID'] ?? null) : ($turn->prompt_id ?? null),
-            'http_status' => is_int($status) && $status >= 100 && $status <= 599 ? $status : null,
-            'request_id' => is_string($requestId) && preg_match('/^[a-zA-Z0-9._:\/-]{1,200}$/D', $requestId) === 1
-                ? $requestId
-                : null,
-            'retry_attempt' => $event['attempt'] ?? ($turn->retry['retry_attempt'] ?? null),
-            'next_retry_at' => $event['nextRetryAt'] ?? null,
-            'last_scheduled_retry_at' => $event['type'] === 'error' ? ($turn->retry['next_retry_at'] ?? null) : null,
-            'retry_after_ms' => $error['retryAfterMs'] ?? $data['retryAfterMs'] ?? null,
-            'occurred_at' => $event['timestamp'] ?? null
-        ], static fn(mixed $value): bool => $value !== null && $value !== '');
+        return array_filter(
+            [
+                'type' => $type,
+                'source' => $providerError ? 'provider' : 'opencode',
+                'provider' => $data['providerID'] ?? (isset($model[1]) ? $model[0] : null),
+                'model' => $data['modelID'] ?? ($model[1] ?? $model[0]),
+                'phase' => $phase,
+                'delivery' => match ($phase) {
+                    'startup' => 'not_submitted',
+                    'steering' => 'unknown',
+                    default => isset($turn->prompt_id) || isset($turn->assistant_id) || $providerError
+                        ? 'accepted'
+                        : 'unknown'
+                },
+                'native_prompt_id' => $phase === 'steering' ? $event['promptID'] ?? null : $turn->prompt_id ?? null,
+                'native_request_id' => $event['requestID'] ?? null,
+                'native_request_session_id' => isset($event['requestID']) ? $event['sessionID'] ?? null : null,
+                'native_request_status' => $event['requestStatus'] ?? null,
+                'native_outcome' => $event['nativeOutcome'] ?? null,
+                'http_status' => is_int($status) && $status >= 100 && $status <= 599 ? $status : null,
+                'request_id' =>
+                    is_string($requestId) && preg_match('/^[a-zA-Z0-9._:\/-]{1,200}$/D', $requestId) === 1
+                        ? $requestId
+                        : null,
+                'retry_attempt' => $event['attempt'] ?? ($turn->retry['retry_attempt'] ?? null),
+                'next_retry_at' => $event['nextRetryAt'] ?? null,
+                'last_scheduled_retry_at' => $event['type'] === 'error' ? $turn->retry['next_retry_at'] ?? null : null,
+                'retry_after_ms' => $error['retryAfterMs'] ?? ($data['retryAfterMs'] ?? null),
+                'occurred_at' => $event['timestamp'] ?? null
+            ],
+            static fn(mixed $value): bool => $value !== null && $value !== ''
+        );
     }
 
     /**
-     * Verify a persisted terminal turn when the CLI omits its final event.
+     * Require the client to confirm a native terminal outcome.
      */
     protected function makeApiCall(?array $args = null): mixed
     {
@@ -15437,119 +15452,19 @@ class ai_opencode extends ai_harness
             $this->emitTranscript('turn', 'Turn completed', 'completed', null, false, 'status');
             return $result;
         }
-        $completion = null;
-        if (
-            !$this->aborted &&
-            (isset($turn->prompt_id) || isset($turn->assistant_id)) &&
-            $this->cli_session_id !== null
-        ) {
-            $session = "'" . str_replace("'", "''", $this->cli_session_id) . "'";
-            $message = "'" . str_replace(search: "'", replace: "''", subject: (string) ($turn->assistant_id ?? '')) . "'";
-            $prompt = "'" . str_replace(search: "'", replace: "''", subject: (string) ($turn->prompt_id ?? '')) . "'";
-            $query = <<<SQL
-            WITH admitted AS (
-                SELECT seq FROM session_message WHERE session_id = {$session} AND id = {$prompt} AND type = 'user'
-            ),
-            answer AS (
-                SELECT seq FROM session_message WHERE session_id = {$session} AND id = {$message} AND type = 'assistant'
-            ),
-            anchor AS (SELECT COALESCE(
-                (SELECT seq FROM admitted),
-                (SELECT MAX(seq) FROM session_message WHERE session_id = {$session} AND type = 'user'
-                    AND seq < (SELECT seq FROM answer))
-            ) AS seq),
-            idle AS (
-                SELECT completion.seq, completion.data FROM session_message AS completion
-                WHERE completion.session_id = {$session} AND completion.type = 'idle'
-                AND completion.seq > (SELECT seq FROM anchor)
-                AND (EXISTS (SELECT 1 FROM admitted) OR (
-                    completion.seq > (SELECT seq FROM answer)
-                    AND NOT EXISTS (SELECT 1 FROM session_message AS next_user
-                        WHERE next_user.session_id = {$session} AND next_user.type = 'user'
-                        AND next_user.seq > (SELECT seq FROM answer) AND next_user.seq < completion.seq)
-                ))
-                ORDER BY completion.seq LIMIT 1
-            ),
-            turn AS (
-                SELECT seq, data FROM session_message WHERE session_id = {$session} AND type = 'assistant'
-                AND seq > (SELECT seq FROM anchor) AND seq < (SELECT seq FROM idle)
-            )
-            SELECT json_object(
-                'reason', (SELECT json_extract(data, '$.finish') FROM turn ORDER BY seq DESC LIMIT 1),
-                'completed', (SELECT json_extract(data, '$.time.completed') FROM turn ORDER BY seq DESC LIMIT 1),
-                'outcome', (SELECT json_extract(data, '$.outcome') FROM idle),
-                'error', (SELECT json_extract(data, '$.error') FROM idle),
-                'cost', SUM(COALESCE(json_extract(data, '$.cost'), 0)),
-                'tokens', json_object(
-                    'input', SUM(COALESCE(json_extract(data, '$.tokens.input'), 0)),
-                    'output', SUM(COALESCE(json_extract(data, '$.tokens.output'), 0)),
-                    'cache', json_object(
-                        'read', SUM(COALESCE(json_extract(data, '$.tokens.cache.read'), 0)),
-                        'write', SUM(COALESCE(json_extract(data, '$.tokens.cache.write'), 0)))))
-            FROM turn
-            SQL;
-            if ($this->isRemote()) {
-                $home = $this->cli_session_home ?? $this->cli_auth_home;
-                $candidates =
-                    $home !== null
-                        ? escapeshellarg(rtrim($home, '/') . '/opencode/data/opencode/opencode.db')
-                        : '"$XDG_DATA_HOME/opencode/opencode.db" "$HOME/.local/share/opencode/opencode.db"';
-                $command = array_merge($this->sshCommand(), [
-                    'for candidate in ' .
-                    $candidates .
-                    '; do if [ -f "$candidate" ]; then ' .
-                    'exec sqlite3 -readonly "$candidate" ' .
-                    escapeshellarg($query) .
-                    '; fi; done; exit 1'
-                ]);
-                exec(implode(' ', array_map('escapeshellarg', $command)) . ' 2>/dev/null', $output, $status);
-                if ($status === 0) {
-                    $completion = json_decode(implode(PHP_EOL, $output), true);
-                }
-            }
-            if (!$this->isRemote()) {
-                $database = self::getOpenCodeDatabasePath($this->cli_session_home ?? $this->cli_auth_home);
-                if ($database !== null) {
-                    try {
-                        $connection = new \PDO(
-                            'sqlite:file:' . str_replace('%2F', replace: '/', subject: rawurlencode($database)) . '?mode=ro',
-                            options: [\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION]
-                        );
-                        $completion = json_decode((string) $connection->query($query)->fetchColumn(), true);
-                    } catch (\PDOException) {
-                        $completion = null;
-                    }
-                }
-            }
-        }
-        if (
-            $error === null &&
-            $runnerSucceeded &&
-            ($completion['reason'] ?? null) === 'stop' &&
-            ($completion['completed'] ?? 0) > 0 &&
-            ($completion['outcome'] ?? null) === 'succeeded'
-        ) {
-            $this->harness_costs = 0.0;
-            foreach ($result->result->usage as &$tokens) {
-                $tokens = 0;
-            }
-            unset($tokens);
-            $this->handleEvent(['type' => 'step_finish', 'part' => $completion], $result, $this->stream_callback);
-            $this->harness_empty_response_allowed = true;
-            $this->emitTranscript('turn', 'Turn completed', 'completed', null, false, 'status');
-        }
-        if (!$this->harness_empty_response_allowed && ($error === null || is_array($completion['error'] ?? null))) {
-            $this->handleEvent([
-                'type' => 'error',
-                'phase' => is_array($completion['error'] ?? null) ? null : 'reconcile',
-                'error' => $completion['error'] ?? [
-                    'type' => 'opencode.unverified_turn',
-                    'message' => 'OpenCode exited without a verified successful turn; the prompt was not replayed.'
-                ]
-            ], $result, $this->stream_callback);
-        }
-        if (($result->result->error->details ?? null) !== null && isset($completion['outcome'])) {
-            $result->result->error->details['native_outcome'] = $completion['outcome'];
+        if ($error === null) {
+            $this->handleEvent(
+                [
+                    'type' => 'error',
+                    'phase' => 'reconcile',
+                    'error' => [
+                        'type' => 'opencode.unverified_turn',
+                        'message' => 'OpenCode exited without a verified successful turn; the prompt was not replayed.'
+                    ]
+                ],
+                $result,
+                $this->stream_callback
+            );
         }
         if ($this->stream === true && ($this->stream_response?->result ?? null) !== null) {
             $this->stream_response->result->stop_reason = $result->result->stop_reason;
@@ -16469,43 +16384,35 @@ class ai_opencode extends ai_harness
 
     protected function buildArgs(): array
     {
-        $args = [
-            $this->payloadFile('opencode.mjs', (string) file_get_contents(__DIR__ . '/harness/opencode.mjs')),
-            (string) parent::resolveBinary(),
-            (string) $this->timeout,
-            'run'
-        ];
-        if ($this->cli_session_id !== null) {
-            $args[] = '--session';
-            $args[] = $this->cli_session_id;
-        }
-        if ($this->cli_session_id === null && $this->cli_resume_latest) {
-            $args[] = '--continue';
-        }
-        $args = array_merge($args, [
-            '--format',
-            'json',
-            '--auto',
-            '--thinking',
-            '--log-level',
-            'error'
-        ]);
-        foreach ($this->harnessFilePaths() as $path) {
-            $args[] = '--file';
-            $args[] = $path;
-        }
+        $model = null;
         if ($this->model !== null) {
+            [$provider, $modelId] = explode('/', $this->model, limit: 2);
             $efforts = ['minimal', 'low', 'medium', 'high', 'max'];
-            foreach ($this->models as $model) {
-                if ($model['name'] === $this->model) {
-                    $efforts = $model['efforts'];
+            foreach ($this->models as $availableModel) {
+                if ($availableModel['name'] === $this->model) {
+                    $efforts = $availableModel['efforts'];
                     break;
                 }
             }
-            $args[] = '--model';
-            $args[] = $this->model . (in_array($this->effort, $efforts, true) ? '#' . $this->effort : '');
+            $model = ['providerID' => $provider, 'id' => $modelId];
+            if (in_array($this->effort, $efforts, strict: true)) {
+                $model['variant'] = $this->effort;
+            }
         }
-        return $args;
+        return [
+            $this->payloadFile('opencode.mjs', (string) file_get_contents(__DIR__ . '/harness/opencode.mjs')),
+            (string) parent::resolveBinary(),
+            (string) $this->timeout,
+            json_encode(
+                [
+                    'sessionID' => $this->cli_session_id,
+                    'resume' => $this->cli_resume_latest,
+                    'model' => $model,
+                    'files' => $this->harnessFilePaths()
+                ],
+                JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES
+            )
+        ];
     }
 
     protected function handleEvent(array $event, object $result, ?\Closure $emit): void
@@ -16522,6 +16429,25 @@ class ai_opencode extends ai_harness
             if (!$failed) {
                 unset($turn->retry);
             }
+        }
+        if ($type === 'native.stop_wait') {
+            $turn->harness_stop_wait = true;
+            $this->emitTranscript(
+                'opencode-stop-wait',
+                'Waiting for independent native work before releasing the server',
+                'running',
+                null,
+                false,
+                'status'
+            );
+            return;
+        }
+        if ($type === 'native.context') {
+            if ($event['state'] === 'prepared') {
+                $this->emitHarnessSession($emit, $event['session_id']);
+            }
+            $this->emitStreamEvent($event, 'native_context');
+            return;
         }
         if ($type === 'prompt_admitted') {
             $turn->prompt_id = $event['promptID'];
@@ -16639,23 +16565,43 @@ class ai_opencode extends ai_harness
         }
 
         if ($type === 'text') {
-            $text = (string) ($event['part']['text'] ?? '');
-            if (trim($text) === '') {
+            $part = $event['part'];
+            $text = (string) ($part['text'] ?? '');
+            $id = $part['id'] ?? null;
+            $complete = !isset($part['time']) || isset($part['time']['end']);
+            $existing = $id !== null ? $turn->opencode_text_parts[$id] ?? null : null;
+            if ($existing === null && ($text === '' || ($complete && trim($text) === ''))) {
                 return;
             }
-            $index = $this->content_block_index++;
-            $this->emitAnthropicEvent($emit, [
-                'type' => 'content_block_start',
-                'index' => $index,
-                'content_block' => ['type' => 'text', 'text' => '', 'id' => $event['part']['id'] ?? null]
-            ]);
-            $this->emitAnthropicEvent($emit, [
-                'type' => 'content_block_delta',
-                'index' => $index,
-                'delta' => ['type' => 'text_delta', 'text' => $text]
-            ]);
-            $this->emitAnthropicEvent($emit, ['type' => 'content_block_stop', 'index' => $index]);
-            $result->result->content[] = (object) ['type' => 'text', 'text' => $text];
+            if ($existing === null) {
+                $index = $this->content_block_index++;
+                $content = (object) ['type' => 'text', 'text' => ''];
+                $turn->content[] = $content;
+                if ($id !== null && !$complete) {
+                    $turn->opencode_text_parts[$id] = ['index' => $index, 'content' => $content];
+                }
+                $this->emitAnthropicEvent($emit, [
+                    'type' => 'content_block_start',
+                    'index' => $index,
+                    'content_block' => ['type' => 'text', 'text' => '', 'id' => $id]
+                ]);
+            }
+            if ($existing !== null) {
+                $index = $existing['index'];
+                $content = $existing['content'];
+            }
+            $content->text .= $text;
+            if ($text !== '') {
+                $this->emitAnthropicEvent($emit, [
+                    'type' => 'content_block_delta',
+                    'index' => $index,
+                    'delta' => ['type' => 'text_delta', 'text' => $text]
+                ]);
+            }
+            if ($complete) {
+                $this->emitAnthropicEvent($emit, ['type' => 'content_block_stop', 'index' => $index]);
+                unset($turn->opencode_text_parts[$id]);
+            }
             return;
         }
 

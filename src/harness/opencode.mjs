@@ -2,12 +2,13 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { delimiter, isAbsolute, join, resolve } from 'node:path';
+import { basename, delimiter, isAbsolute, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Readable } from 'node:stream';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
 
 if (process.argv[2] === '--aihelper-client') {
     let [binary, registration, ...args] = process.argv.slice(3);
@@ -49,8 +50,8 @@ if (process.argv[2] === '--aihelper-client') {
     process.exit(result.status ?? 1);
 }
 
-let [binary, timeoutSeconds, ...args] = process.argv.slice(2);
-let requestedSession = args.includes('--session') ? args[args.indexOf('--session') + 1] : undefined;
+let [binary, timeoutSeconds, rawOptions] = process.argv.slice(2);
+let options = JSON.parse(rawOptions);
 let fallbackRuntime = Number(timeoutSeconds) * 1000;
 let password = randomBytes(32).toString('base64url');
 let environment = { ...process.env, PWD: process.cwd(), OPENCODE_PASSWORD: password };
@@ -61,28 +62,53 @@ let server;
 let endpoint;
 let profileLock;
 let clientDirectory;
-let runner;
 let session;
-let prompt;
+let promptID = `msg_${randomBytes(13).toString('hex')}`;
+let path;
+let directory;
+let stopTask;
+let promotedAt;
 let stopping = false;
 let finished = false;
 let terminalError = false;
+let successful = false;
+let submitting = false;
+let admitted = false;
+let promoted = false;
+let visible = false;
+let shared = false;
+let executionActive = false;
+let precedingAutomation = [];
+let precedingInput = false;
+let executionOwned = false;
+let outcome;
+let streamLost = false;
+let recovering = false;
 let submissions = Promise.resolve();
-let steeringInputs = new Set();
-let renderedReplies = new Set();
 let waiting = [];
-let jobs = new Map();
-let reasoningParts = new Map();
+let ownedInputs = new Set([promptID]);
+let deliveredInputs = new Set();
+let cancelledInputs = new Set();
 let queuedInputs = new Map();
-let admissions = new Map();
-let pendingDeliveries = new Map();
-let nativeInputReports = Promise.resolve();
-let acceptingNativeInputs = true;
-let markExecutionEnded;
-let executionEnded = new Promise(resolve => {
-    markExecutionEnded = resolve;
+let reportedInputs = new Set();
+let assistantSteps = new Map();
+let jobs = new Map();
+let expectedJobs = new Set();
+let expectedChildren = new Set();
+let ownedSessions = new Set();
+let handledRequests = new Set();
+let background = false;
+let signalChange;
+let changed = new Promise(resolve => {
+    signalChange = resolve;
 });
-let jobCheck;
+
+function notify() {
+    signalChange();
+    changed = new Promise(resolve => {
+        signalChange = resolve;
+    });
+}
 
 function emit(event) {
     process.stdout.write(JSON.stringify(event) + '\n');
@@ -211,359 +237,764 @@ async function prepareWebSearch() {
     }
 }
 
-function reportJob(job, status, cancellation) {
-    if (job.status === status && job.cancellation === cancellation && job.reportedDeadline === job.deadline) return;
-    job.status = status;
-    job.cancellation = cancellation;
-    job.reportedDeadline = job.deadline;
+function context(state, event) {
+    if (recovering && state === 'delivered') return;
     emit({
-        type: 'background_job',
-        job: {
-            id: job.id,
-            kind: job.kind ?? 'unknown',
-            session_id: job.owner?.sessionID,
-            child_session_id: job.owner?.childSessionID,
-            shell_id: job.owner?.shellID,
-            started_at: job.owner?.time.started,
-            status,
-            deadline: job.deadline,
-            remaining_ms: status === 'running' ? Math.max(0, job.deadline - Date.now()) : undefined,
-            cancellation
-        }
+        type: 'native.context',
+        harness: 'opencode',
+        state,
+        session_id: session,
+        prompt_id: promptID,
+        native_event_id: event?.id,
+        native_sequence: event?.durable?.seq,
+        input_id: event?.data?.inboxID,
+        outcome: state === 'settled' ? outcome : undefined
     });
-    if ((status === 'lost' || cancellation === 'unconfirmed') && !stopping && !finished && !terminalError) {
-        fail(`opencode.background.${status}`, `OpenCode background work could not be verified (${status}).`, {
-            phase: 'background'
+}
+
+function admittedPrompt() {
+    if (admitted) return;
+    admitted = true;
+    emit({ type: 'prompt_admitted', sessionID: session, promptID });
+}
+
+function render(type, part, timestamp = Date.now()) {
+    emit({ type, sessionID: session, timestamp, part });
+}
+
+function step(messageID, timestamp) {
+    if (!assistantSteps.has(messageID)) {
+        let info = { started: timestamp, parts: new Map(), tools: new Map(), ended: false };
+        assistantSteps.set(messageID, info);
+        render('step_start', { id: `prt_${messageID}_step_start`, messageID }, timestamp);
+    }
+    return assistantSteps.get(messageID);
+}
+
+function renderText(messageID, kind, ordinal, text, timestamp, complete, eventID) {
+    let info = step(messageID, timestamp);
+    let key = `${kind}:${ordinal}`;
+    let part = info.parts.get(key);
+    if (!part) {
+        part = {
+            id: eventID ? eventID.replace(/^evt_/, 'prt_') : `prt_${messageID.replace(/^msg_/, '')}_${kind}-${ordinal}`,
+            text: '',
+            started: timestamp,
+            ended: false
+        };
+        info.parts.set(key, part);
+    }
+    if (part.ended) return;
+    if (complete && !text.startsWith(part.text)) {
+        fail('opencode.part_mismatch', 'OpenCode could not reconcile a streamed part with its native message.', {
+            phase: 'reconcile'
         });
-        runner.kill('SIGINT');
-        setTimeout(() => {
-            if (runner.exitCode === null && runner.signalCode === null) runner.kill('SIGKILL');
-        }, 4000).unref();
+        return;
+    }
+    let delta = complete ? text.slice(part.text.length) : text;
+    part.text += delta;
+    if (kind === 'text') {
+        render(
+            'text',
+            {
+                id: part.id,
+                messageID,
+                text: delta,
+                time: { start: part.started, ...(complete ? { end: timestamp } : {}) }
+            },
+            timestamp
+        );
+    } else if (complete) {
+        render(
+            'reasoning',
+            { id: part.id, messageID, text: part.text, time: { start: part.started, end: timestamp } },
+            timestamp
+        );
+    } else if (delta) {
+        render('reasoning', { id: part.id, messageID, text: delta, time: { start: part.started } }, timestamp);
+    }
+    part.ended = complete;
+}
+
+function renderTool(messageID, item, timestamp) {
+    let info = step(messageID, timestamp);
+    let existing = info.tools.get(item.id);
+    if (existing?.ended) return;
+    let state = item.state;
+    if (!['completed', 'error'].includes(state.status)) return;
+    let textParts = (state.content ?? []).filter(content => content.type === 'text').map(content => content.text);
+    let output = ['shell', 'bash'].includes(item.name) ? (textParts[0] ?? '') : textParts.filter(Boolean).join('\n');
+    if (item.name === 'read' && output.startsWith('{')) {
+        try {
+            let page = JSON.parse(output);
+            if (typeof page.content === 'string' && (page.type === 'text-page' || page.encoding === 'utf8')) {
+                output = page.content;
+            }
+            if (Array.isArray(page.entries)) {
+                output = page.entries
+                    .map(entry => (typeof entry === 'string' ? entry : entry.path))
+                    .filter(Boolean)
+                    .join('\n');
+            }
+        } catch {
+            // The native tool output is already usable if it is not a page envelope.
+        }
+    }
+    render(
+        'tool_use',
+        {
+            id: item.id,
+            messageID,
+            tool: item.name ?? existing?.name ?? 'tool',
+            state: {
+                status: state.status,
+                input: state.input ?? existing?.input ?? {},
+                ...(state.status === 'completed' ? { output } : { error: state.error?.message ?? output }),
+                metadata: state.metadata
+            }
+        },
+        timestamp
+    );
+    info.tools.set(item.id, { ...existing, ended: true });
+    let shellID = state.metadata?.shellID ?? state.metadata?.metadata?.shellID;
+    if (['generate_image', 'generate_video'].includes(item.name) && typeof state.metadata?.jobID === 'string') {
+        expectedJobs.add(state.metadata.jobID);
+    }
+    if (
+        ['shell', 'bash'].includes(item.name) &&
+        shellID &&
+        (state.input?.background === true || state.metadata?.status === 'running')
+    )
+        expectedJobs.add(shellID);
+    if (
+        item.name === 'subagent' &&
+        state.metadata?.status === 'running' &&
+        typeof state.metadata.sessionID === 'string'
+    ) {
+        expectedChildren.add(state.metadata.sessionID);
+    }
+    if (shellID && state.input?.background === true && jobs.has(shellID)) {
+        let job = jobs.get(shellID);
+        job.runtime = Number(state.input.timeout) || fallbackRuntime;
+        reportJob(job, job.native.status);
     }
 }
 
-function trackJob(id) {
-    if (!jobs.has(id)) jobs.set(id, { id });
-    return jobs.get(id);
-}
-
-async function checkJobs() {
-    let candidates = [...jobs.values()].filter(job => !job.status || job.status === 'running');
-    if (
-        !session ||
-        prompt?.active === null ||
-        !candidates.some(
-            job =>
-                job.attached ||
-                (prompt && job.native?.status === 'running' && job.native.time.started >= prompt.created)
-        )
-    )
-        return;
-    let active = await read(`/api/experimental/job?sessionID=${encodeURIComponent(session)}&descendants=true`)
-        .then(result => result?.data)
-        .catch(() => undefined);
-    await Promise.all(
-        candidates.map(async job => {
-            let current = active?.find(info => info.id === job.id);
-            let info = job.native?.status === 'running' ? (current ?? job.native) : (job.native ?? current);
-            // An attached ID is ours only when observed on the private server or named by our shell call.
-            if (prompt && info && info.time.started < (prompt.deliveredAt ?? prompt.created)) {
-                delete job.attached;
-                return;
-            }
-            if (prompt?.active && current && job.native) job.attached ??= Date.now();
-            if (!job.attached) return;
-            if (!info || !(job.native || (job.runtime !== undefined && info.sessionID === session))) {
-                if (finished || Date.now() - job.attached >= 4000) reportJob(job, 'lost', 'unconfirmed');
-                return;
-            }
-            job.kind = info.kind;
-            job.owner = info;
-            job.deadline = info.time.started + (job.runtime || fallbackRuntime);
-            let shell = info.shellID
-                ? (job.shellExit ??
-                  (await read(`/api/shell/${encodeURIComponent(info.shellID)}`)
-                      .then(result => (result === null ? null : result.data))
-                      .catch(() => undefined)))
-                : undefined;
-            // A shell's job can be recorded as completed even if the command exited nonzero.
-            let status = info.shellID
-                ? ({
-                      running: 'running',
-                      timeout: 'timeout',
-                      killed: 'cancelled',
-                      exited: shell?.exit === 0 ? 'completed' : 'error'
-                  }[shell?.status] ?? (info.status === 'completed' ? undefined : info.status))
-                : info.status;
-            if (status === undefined) {
-                if (finished || Date.now() - (job.unverifiedSince ??= Date.now()) >= 4000) {
-                    reportJob(job, 'lost', 'unconfirmed');
-                }
-                return;
-            }
-            delete job.unverifiedSince;
-            if (status !== 'running') {
-                reportJob(
-                    job,
-                    status === 'cancelled' ? (job.cancelReason ?? status) : status,
-                    status === 'cancelled' ? 'confirmed' : undefined
-                );
-                return;
-            }
-
-            job.misses = shell === null || (!info.shellID && active && !current) ? (job.misses ?? 0) + 1 : 0;
-            if (!job.cancelReason && (stopping || finished || Date.now() >= job.deadline || job.misses >= 2)) {
-                job.cancelReason = stopping ? 'cancelled' : Date.now() >= job.deadline ? 'timeout' : 'lost';
-                job.cancelAt = Date.now();
-                await request(`/api/experimental/job/${encodeURIComponent(job.id)}/cancel`, 'POST').catch(() => {});
-            }
-            if (job.cancelReason && Date.now() - job.cancelAt >= 4000) {
-                reportJob(job, job.cancelReason, 'unconfirmed');
-                return;
-            }
-            if (!info.shellID || shell?.status === 'running') reportJob(job, 'running');
-        })
+function finishStep(messageID, data, timestamp) {
+    let info = step(messageID, timestamp);
+    if (info.ended) return;
+    info.ended = true;
+    render(
+        'step_finish',
+        {
+            id: `prt_${messageID}_step_finish`,
+            messageID,
+            reason: data.finish,
+            tokens: data.tokens,
+            cost: data.cost,
+            snapshot: data.snapshot
+        },
+        timestamp
     );
 }
 
-function pollJobs() {
-    jobCheck ??= checkJobs()
-        .catch(() => {})
-        .finally(() => {
-            jobCheck = undefined;
-        });
-    return jobCheck;
-}
-
-async function cancelGlobalForm(form) {
-    if (form.sessionID !== 'global' || stopping || finished) return;
-    if (!terminalError) {
-        fail('opencode.form_unanswerable', 'OpenCode requested interactive MCP input in a headless run.', {
-            phase: 'run'
-        });
+function renderNative(event) {
+    let data = event.data;
+    let messageID = data.assistantMessageID;
+    if (typeof messageID !== 'string') return;
+    let time = event.created ?? Date.now();
+    if (event.type === 'session.step.started') {
+        step(messageID, time);
+        return;
     }
-    await request(`/api/session/global/form/${encodeURIComponent(form.id)}`, 'DELETE').catch(() => {});
+    if (!assistantSteps.has(messageID)) return;
+    if (event.type === 'session.step.ended') {
+        finishStep(messageID, data, time);
+        return;
+    }
+    if (event.type === 'session.retry.scheduled') {
+        emit({
+            type: 'retry',
+            sessionID: session,
+            timestamp: time,
+            messageID,
+            attempt: data.attempt,
+            nextRetryAt: data.at,
+            error: data.error
+        });
+        return;
+    }
+    let partEvent = /^session\.(text|reasoning)\.(started|delta|ended)$/.exec(event.type);
+    if (partEvent) {
+        let [, kind, status] = partEvent;
+        if (status === 'started') {
+            let info = assistantSteps.get(messageID);
+            let key = `${kind}:${data.ordinal}`;
+            info.parts.set(key, { id: event.id.replace(/^evt_/, 'prt_'), text: '', started: time, ended: false });
+            return;
+        }
+        renderText(
+            messageID,
+            kind,
+            data.ordinal,
+            status === 'delta' ? data.delta : data.text,
+            time,
+            status === 'ended',
+            event.id
+        );
+        return;
+    }
+    let tools = assistantSteps.get(messageID).tools;
+    if (event.type === 'session.tool.input.started') tools.set(data.id, { name: data.name });
+    if (event.type === 'session.tool.called') tools.set(data.id, { ...tools.get(data.id), input: data.input });
+    if (event.type === 'session.tool.success' || event.type === 'session.tool.failed') {
+        let tool = tools.get(data.id);
+        if (!tool?.name) return;
+        renderTool(
+            messageID,
+            {
+                id: data.id,
+                name: tool.name,
+                state: {
+                    status: event.type === 'session.tool.success' ? 'completed' : 'error',
+                    input: tool.input,
+                    content: data.content,
+                    error: data.error,
+                    metadata: data.metadata
+                }
+            },
+            time
+        );
+    }
 }
 
-function reportNativeInput(delivery) {
-    if (!acceptingNativeInputs) return;
-    let { sessionID, inboxID, payload } = delivery;
-    nativeInputReports = nativeInputReports.then(async () => {
-        if (payload === undefined) {
-            // The delivery may be observed even when admission preceded this subscription.
-            let path = `/api/session/${encodeURIComponent(sessionID)}/message/${encodeURIComponent(inboxID)}`;
-            let message = (await read(path).catch(() => null))?.data;
-            if (message?.id !== inboxID || message.type !== 'user') return;
-            payload = message;
+function reportJob(job, status, cancellation) {
+    let info = job.native;
+    let deadline = info.time.started + (job.runtime || fallbackRuntime);
+    if (job.status === status && job.cancellation === cancellation && job.deadline === deadline) return;
+    job.status = status;
+    job.cancellation = cancellation;
+    job.deadline = deadline;
+    clearTimeout(job.timer);
+    if (status !== 'running') clearTimeout(job.confirmationTimer);
+    if (status === 'running' && !job.cancelReason) {
+        job.timer = setTimeout(
+            async () => {
+                job.cancelReason = 'timeout';
+                let response = await request(
+                    `/api/experimental/job/${encodeURIComponent(info.id)}/cancel`,
+                    'POST'
+                ).catch(() => null);
+                if (!response?.ok) {
+                    reportJob(job, 'timeout', 'unconfirmed');
+                    fail('opencode.background.timeout', 'OpenCode could not cancel an expired background job.', {
+                        phase: 'background'
+                    });
+                    notify();
+                    return;
+                }
+                if (job.status === 'running') {
+                    job.confirmationTimer = setTimeout(() => {
+                        if (job.status !== 'running') return;
+                        reportJob(job, 'timeout', 'unconfirmed');
+                        fail('opencode.background.timeout', 'OpenCode did not confirm background job cancellation.', {
+                            phase: 'background'
+                        });
+                        notify();
+                    }, 4000);
+                    job.confirmationTimer.unref();
+                }
+            },
+            Math.max(1, deadline - Date.now())
+        );
+        job.timer.unref();
+    }
+    emit({
+        type: 'background_job',
+        job: {
+            id: info.id,
+            kind: info.kind,
+            session_id: info.sessionID,
+            child_session_id: info.childSessionID,
+            shell_id: info.shellID,
+            started_at: info.time.started,
+            status,
+            deadline,
+            remaining_ms: status === 'running' ? Math.max(0, deadline - Date.now()) : undefined,
+            cancellation
         }
-        let automation = payload.metadata?.automation;
-        if (typeof automation?.id !== 'string') return;
-        emit({
-            type: 'native.input',
-            id: inboxID,
-            harness: 'opencode',
-            source: 'automation',
-            session_id: sessionID,
-            automation_id: automation.id,
-            automation_name: typeof automation.name === 'string' ? automation.name : undefined,
-            automation_run: typeof automation.run === 'number' ? automation.run : undefined,
-            text: payload.text,
-            scope: 'shared_turn',
-            delivered_at: delivery.created,
-            native_event_id: delivery.id
-        });
     });
+}
+
+function updateJob(info, confirmed = false) {
+    let job = jobs.get(info.id);
+    if (!job) {
+        if (
+            !ownedSessions.has(info.sessionID) ||
+            (!confirmed && (!visible || info.status !== 'running' || info.time.started < promotedAt))
+        )
+            return;
+        job = { native: info };
+        jobs.set(info.id, job);
+        background = true;
+    }
+    job.native = info;
+    if (info.childSessionID) ownedSessions.add(info.childSessionID);
+    let status = info.status;
+    if (status === 'cancelled' && job.cancelReason) status = job.cancelReason;
+    if (info.shellID && status === 'completed' && job.status !== 'completed' && job.status !== 'error') {
+        // Shell completion and the job notification can be distinct native events.
+        job.needsShell = true;
+        job.confirmationTimer ??= setTimeout(() => {
+            if (!job.needsShell) return;
+            reportJob(job, 'lost', 'unconfirmed');
+            fail('opencode.background.lost', 'OpenCode did not confirm the native shell result.', {
+                phase: 'background'
+            });
+            notify();
+        }, 4000);
+        job.confirmationTimer.unref();
+        return;
+    }
+    if (info.shellID && status === 'completed' && ['completed', 'error'].includes(job.status)) return;
+    reportJob(job, status, info.status === 'cancelled' ? 'confirmed' : undefined);
+}
+
+async function reconcileJobs() {
+    for (let job of jobs.values()) {
+        if (!job.needsShell && job.status !== 'running') continue;
+        if (!job.native.shellID) continue;
+        let shell = (await read(`/api/shell/${encodeURIComponent(job.native.shellID)}`).catch(() => null))?.data;
+        if (!shell) continue;
+        let status = {
+            running: 'running',
+            timeout: 'timeout',
+            killed: job.cancelReason ?? 'cancelled',
+            exited: shell.exit === 0 ? 'completed' : 'error'
+        }[shell.status];
+        if (status) reportJob(job, status, shell.status === 'killed' ? 'confirmed' : undefined);
+        if (status && status !== 'running') job.needsShell = false;
+    }
+}
+
+async function reportNativeInput(delivery) {
+    if (reportedInputs.has(delivery.id)) return;
+    let payload = delivery.payload;
+    if (!payload) {
+        let message = (await read(`${path}/message/${encodeURIComponent(delivery.id)}`).catch(() => null))?.data;
+        if (message?.id !== delivery.id || message.type !== 'user') return;
+        payload = message;
+    }
+    let automation = payload.metadata?.automation;
+    if (typeof automation?.id !== 'string') return;
+    reportedInputs.add(delivery.id);
+    emit({
+        type: 'native.input',
+        id: delivery.id,
+        harness: 'opencode',
+        source: 'automation',
+        session_id: session,
+        automation_id: automation.id,
+        automation_name: typeof automation.name === 'string' ? automation.name : undefined,
+        automation_run: typeof automation.run === 'number' ? automation.run : undefined,
+        text: payload.text,
+        scope: 'shared_turn',
+        delivered_at: delivery.created,
+        native_event_id: delivery.eventID
+    });
+}
+
+async function permissionReply(requestInfo) {
+    let owner = requestInfo.sessionID;
+    if (!ownedSessions.has(owner) || handledRequests.has(requestInfo.id)) return;
+    handledRequests.add(requestInfo.id);
+    let ownsRequest =
+        visible &&
+        ownedSessions.has(owner) &&
+        !shared &&
+        !recovering &&
+        (!requestInfo.source?.messageID || owner !== session || assistantSteps.has(requestInfo.source.messageID));
+    let decision = ownsRequest && requestInfo.metadata?.required !== true ? 'once' : 'reject';
+    let response = await request(
+        `/api/session/${encodeURIComponent(owner)}/permission/${encodeURIComponent(requestInfo.id)}/reply`,
+        'POST',
+        {
+            decision,
+            ...(decision === 'reject'
+                ? { message: 'This headless run cannot verify or obtain permission for this request.' }
+                : {})
+        }
+    ).catch(() => null);
+    if (!response?.ok && ownsRequest)
+        fail('opencode.permission_unverified', 'OpenCode permission request could not be settled.', {
+            phase: 'run',
+            requestID: requestInfo.id,
+            sessionID: owner,
+            requestStatus: 'unverified'
+        });
+}
+
+async function cancelForm(form, location) {
+    let global = form.sessionID === 'global';
+    if (global && location?.directory !== directory) return;
+    if (!global && !ownedSessions.has(form.sessionID) && form.sessionID !== session) return;
+    if (handledRequests.has(form.id)) return;
+    handledRequests.add(form.id);
+    let question = !global && form.metadata?.kind === 'question';
+    let response = await request(
+        `/api/session/${encodeURIComponent(form.sessionID)}/form/${encodeURIComponent(form.id)}` +
+            (question
+                ? '?message=' +
+                  encodeURIComponent(
+                      'This non-interactive run cannot ask the user questions. Continue without an answer.'
+                  )
+                : ''),
+        'DELETE'
+    ).catch(() => null);
+    if ((global || !question || !response?.ok) && !terminalError) {
+        fail(
+            'opencode.form_unanswerable',
+            'OpenCode requested interactive input that cannot be safely answered in a headless run.',
+            {
+                phase: 'run',
+                requestID: form.id,
+                sessionID: form.sessionID,
+                requestStatus: response?.ok ? 'cancelled' : 'unverified'
+            }
+        );
+    }
+}
+
+async function settlePendingRequests() {
+    let [permissions, forms, globals] = await Promise.all([
+        read(`${path}/permission`),
+        read(`${path}/form`),
+        read(`/api/form?${new URLSearchParams({ 'location[directory]': directory })}`)
+    ]);
+    for (let permission of permissions?.data ?? []) await permissionReply(permission);
+    for (let form of forms?.data ?? []) await cancelForm(form);
+    for (let form of globals?.data ?? []) await cancelForm(form, globals.location);
+}
+
+function ownsNotice(metadata) {
+    if (!metadata) return false;
+    if (typeof metadata.jobID === 'string' && jobs.has(metadata.jobID)) return true;
+    if (typeof metadata.shellID === 'string' && jobs.has(metadata.shellID)) return true;
+    return (
+        typeof metadata.childID === 'string' &&
+        [...jobs.values()].some(job => job.native.childSessionID === metadata.childID)
+    );
+}
+
+async function handleEvent(event) {
+    let data = event.data ?? {};
+    if (event.type === 'permission.asked') {
+        await permissionReply(data);
+        return;
+    }
+    if (event.type === 'form.created') {
+        await cancelForm(data.form, event.location);
+        return;
+    }
+    if (event.type === 'experimental.job.updated') {
+        updateJob(data.info);
+        await reconcileJobs();
+        return;
+    }
+    if (event.type === 'shell.exited' && jobs.has(data.id)) {
+        let job = jobs.get(data.id);
+        let status = {
+            timeout: 'timeout',
+            killed: job.cancelReason ?? 'cancelled',
+            exited: data.exit === 0 ? 'completed' : 'error'
+        }[data.status];
+        if (status) reportJob(job, status, data.status === 'killed' ? 'confirmed' : undefined);
+        return;
+    }
+    if (data.sessionID !== session) return;
+    if (event.type === 'session.inbox.enqueued') {
+        queuedInputs.set(data.inboxID, data.item);
+        if (data.inboxID === promptID) admittedPrompt();
+    }
+    if (event.type === 'session.inbox.cancelled') {
+        cancelledInputs.add(data.inboxID);
+        queuedInputs.delete(data.inboxID);
+    }
+    if (event.type === 'session.execution.started') {
+        executionActive = true;
+        executionOwned = false;
+    }
+    if (event.type === 'session.inbox.delivered') {
+        let item = queuedInputs.get(data.inboxID);
+        queuedInputs.delete(data.inboxID);
+        let own = ownedInputs.has(data.inboxID);
+        let delivery = {
+            id: data.inboxID,
+            payload: item?.type === 'user' ? item.payload : undefined,
+            created: event.created,
+            eventID: event.id
+        };
+        let persisted = !item
+            ? (await read(`${path}/message/${encodeURIComponent(data.inboxID)}`).catch(() => null))?.data
+            : null;
+        if (persisted?.type === 'user') delivery.payload = persisted;
+        let automation = typeof delivery.payload?.metadata?.automation?.id === 'string';
+        let synthetic = item?.type === 'synthetic' || persisted?.type === 'synthetic';
+        let notice = synthetic && ownsNotice(item?.payload?.metadata ?? persisted?.metadata);
+        if (own || notice) {
+            if (own) deliveredInputs.add(data.inboxID);
+            let resumed = !executionOwned;
+            executionOwned = true;
+            visible = true;
+            outcome = undefined;
+            if (data.inboxID !== promptID && resumed) context('delivered', event);
+            if (data.inboxID === promptID) {
+                admittedPrompt();
+                promoted = true;
+                promotedAt = event.created;
+                shared = precedingInput;
+                context('delivered', event);
+                for (let delivery of precedingAutomation) await reportNativeInput(delivery);
+                precedingAutomation = [];
+                if (!stopping) for (let text of waiting.splice(0)) steer(text);
+            }
+        } else if (automation) {
+            if (visible) {
+                shared = true;
+                await reportNativeInput(delivery);
+            } else {
+                precedingInput = true;
+                precedingAutomation.push(delivery);
+            }
+        } else if (visible) {
+            visible = false;
+            shared = true;
+            fail('opencode.foreign_input', 'An unrelated native input was delivered during this execution.', {
+                phase: 'run'
+            });
+        } else {
+            precedingInput = true;
+        }
+    }
+    if (!promoted && event.type === 'session.step.ended' && data.finish === 'stop') {
+        precedingAutomation = [];
+        precedingInput = false;
+    }
+    if (event.type.startsWith('session.execution.') && event.type !== 'session.execution.started') {
+        executionActive = false;
+        if (executionOwned) {
+            outcome = event.type.slice('session.execution.'.length);
+            context('settled', event);
+            visible = false;
+            executionOwned = false;
+            if (outcome !== 'succeeded' && !stopping) {
+                terminalError = true;
+                emit({
+                    type: 'error',
+                    sessionID: session,
+                    nativeOutcome: outcome,
+                    error: data.error ?? { type: 'aborted', message: `OpenCode execution ${outcome}.` }
+                });
+            }
+        } else {
+            precedingAutomation = [];
+            precedingInput = false;
+        }
+    }
+    if (visible && !recovering) renderNative(event);
 }
 
 async function watchRun() {
     let readiness = setTimeout(() => events.abort(), 5000);
     let lines;
     try {
-        let response = await request(
-            '/api/event?types=experimental.job.updated&types=shell.exited&types=form.created' +
-                '&types=session.inbox.enqueued&types=session.inbox.delivered&types=session.inbox.cancelled' +
-                '&types=session.execution.succeeded&types=session.execution.failed&types=session.execution.interrupted' +
-                '&types=session.reasoning.started&types=session.reasoning.ended&types=session.step.ended',
-            'GET',
-            undefined,
-            events.signal
-        );
-        if (!response.ok || !response.body) throw new Error('Could not subscribe to OpenCode job status.');
+        let response = await request('/api/event', 'GET', undefined, events.signal);
+        if (!response.ok || !response.body) throw new Error('Could not subscribe to OpenCode events.');
         lines = createInterface({ input: Readable.fromWeb(response.body) })[Symbol.asyncIterator]();
         let connection;
         do {
             connection = await lines.next();
         } while (!connection.done && !connection.value.startsWith('data:'));
-        if (connection.done || JSON.parse(connection.value.slice(5)).type !== 'server.connected') {
-            throw new Error('OpenCode event subscription is not ready.');
-        }
+        if (connection.done || JSON.parse(connection.value.slice(5)).type !== 'server.connected')
+            throw new Error('OpenCode event stream is not ready.');
     } finally {
         clearTimeout(readiness);
     }
     (async () => {
         for await (let line of lines) {
             if (!line.startsWith('data:')) continue;
-            let event = JSON.parse(line.slice(5));
-            let targetSession = session ?? requestedSession;
-            if (event.type === 'session.inbox.enqueued') {
-                let { item, inboxID, sessionID } = event.data;
-                if (targetSession && sessionID !== targetSession) continue;
-                let automation = item.type === 'user' ? item.payload.metadata?.automation : undefined;
-                if (typeof automation?.id === 'string') {
-                    queuedInputs.set(inboxID, {
-                        sessionID,
-                        payload: { text: item.payload.text, metadata: { automation } }
-                    });
-                    continue;
-                }
-                queuedInputs.set(inboxID, null);
-                if (item.type !== 'user' || admissions.has(sessionID) || !runner) continue;
-                admissions.set(sessionID, { id: inboxID, created: event.created, active: null });
-                if (sessionID === targetSession) bindSession(sessionID);
-            }
-            if (event.type === 'session.inbox.cancelled' || event.type === 'session.inbox.delivered') {
-                let { inboxID, sessionID } = event.data;
-                let admission = admissions.get(sessionID);
-                let queued = queuedInputs.get(inboxID);
-                if (queued === undefined || queued?.sessionID === sessionID) {
-                    queuedInputs.set(inboxID, null);
-                    if (
-                        event.type === 'session.inbox.delivered' &&
-                        (!targetSession || sessionID === targetSession) &&
-                        admission?.active !== false
-                    ) {
-                        let delivered = {
-                            sessionID,
-                            inboxID,
-                            payload: queued?.payload,
-                            created: event.created,
-                            id: event.id
-                        };
-                        if (admission?.active && sessionID === session) {
-                            reportNativeInput(delivered);
-                        } else {
-                            let pending = pendingDeliveries.get(sessionID) ?? [];
-                            pending.push(delivered);
-                            pendingDeliveries.set(sessionID, pending);
-                        }
-                    }
-                }
-                if (
-                    event.type === 'session.inbox.delivered' &&
-                    admission?.active === null &&
-                    inboxID === admission.id
-                ) {
-                    admission.active = true;
-                    admission.deliveredAt = event.created;
-                    // Inputs delivered before our prompt can still belong to this execution.
-                    if (sessionID === session) {
-                        for (let delivered of pendingDeliveries.get(session) ?? []) reportNativeInput(delivered);
-                        pendingDeliveries.delete(session);
-                    }
-                }
-            }
-            let admission = admissions.get(event.data.sessionID);
-            if (event.type === 'session.step.ended' && event.data.finish === 'stop' && !admission?.deliveredAt) {
-                // An earlier automatic reply ended before the caller's prompt was delivered.
-                pendingDeliveries.delete(event.data.sessionID);
-            }
-            if (event.type.startsWith('session.execution.')) {
-                if (admission?.active) {
-                    admission.active = false;
-                    if (event.data.sessionID === session) markExecutionEnded();
-                } else if (!admission?.deliveredAt) {
-                    pendingDeliveries.delete(event.data.sessionID);
-                }
-            }
-            if (runner && event.type === 'form.created' && event.location?.directory === process.cwd()) {
-                void cancelGlobalForm(event.data.form);
-            }
-            if (event.type === 'experimental.job.updated') {
-                trackJob(event.data.info.id).native = event.data.info;
-            }
-            if (event.type === 'shell.exited') {
-                trackJob(event.data.id).shellExit = event.data;
-            }
-            if (
-                session === event.data.sessionID &&
-                (event.type === 'session.reasoning.started' || event.type === 'session.reasoning.ended')
-            ) {
-                let { assistantMessageID, ordinal } = event.data;
-                let projected = `prt_${assistantMessageID.replace(/^msg_/, '')}_reasoning-${ordinal}`;
-                // OpenCode's CLI changes the ID when it projects a part from the message store.
-                if (!reasoningParts.has(projected))
-                    reasoningParts.set(projected, `prt_${event.id.replace(/^evt_/, '')}`);
-            }
+            await handleEvent(JSON.parse(line.slice(5)));
+            notify();
         }
     })()
         .catch(() => {})
-        .finally(markExecutionEnded);
+        .finally(() => {
+            streamLost = !events.signal.aborted;
+            notify();
+        });
 }
 
-function bindSession(id) {
-    if ((session ?? requestedSession) && id !== (session ?? requestedSession)) return;
-    session ??= id;
-    if (!prompt && admissions.has(session)) {
-        prompt = admissions.get(session);
-        emit({ type: 'prompt_admitted', sessionID: session, promptID: prompt.id });
-        if (prompt.deliveredAt !== undefined) {
-            for (let delivered of pendingDeliveries.get(session) ?? []) reportNativeInput(delivered);
-            pendingDeliveries.delete(session);
-        }
-        if (prompt.active === false) markExecutionEnded();
-    }
-    if (session && !stopping && !terminalError) {
-        for (let text of waiting.splice(0)) submit(text);
-    }
-}
-
-function submit(text) {
-    let id = 'msg_' + randomBytes(13).toString('hex');
-    let path = `/api/session/${encodeURIComponent(session)}`;
-    submissions = submissions.then(async () => {
-        if (stopping || terminalError) return;
-        if (finished) {
-            if (!terminalError)
-                fail('opencode.steering_unsubmitted', 'OpenCode ended before accepting a follow-up.', {
-                    phase: 'steering',
-                    promptID: id
-                });
+async function submit(text, id, delivery, files) {
+    ownedInputs.add(id);
+    try {
+        let response = await request(
+            `${path}/prompt`,
+            'POST',
+            { id, text, delivery, files },
+            AbortSignal.timeout(15000)
+        );
+        if (response.ok && (await response.json()).data?.id === id) {
+            if (id === promptID) admittedPrompt();
             return;
         }
-        steeringInputs.add(id);
-        try {
-            let response = await request(`${path}/prompt`, 'POST', { id, text, delivery: 'steer' });
-            if (response.ok) {
-                await response.arrayBuffer();
-                return;
-            }
-        } catch {
-            // The admission response can be lost even after the inbox accepted it.
-        }
-        if (stopping) return;
-        let inbox = await read(`${path}/inbox`).catch(() => null);
-        if (inbox?.data.some(item => item.id === id)) return;
-        let delivered = await read(`${path}/message/${id}`).catch(() => null);
-        if (delivered?.data?.id === id && delivered.data.type === 'user') return;
-        if (stopping) return;
-        fail('opencode.steering_unverified', 'OpenCode did not confirm the follow-up; it was not replayed.', {
-            phase: 'steering',
-            promptID: id
-        });
-    });
+    } catch {
+        // A request that lost its response may already have been accepted.
+    }
+    if (deliveredInputs.has(id) || queuedInputs.has(id) || (id === promptID && admitted)) return;
+    let inbox = await read(`${path}/inbox`).catch(() => null);
+    let delivered = (await read(`${path}/message/${encodeURIComponent(id)}`).catch(() => null))?.data;
+    if (inbox?.data.some(item => item.id === id) || (delivered?.id === id && delivered.type === 'user')) {
+        if (id === promptID) admittedPrompt();
+        return;
+    }
+    if (!stopping)
+        fail(
+            delivery === 'queue' ? 'opencode.delivery_unverified' : 'opencode.steering_unverified',
+            'OpenCode did not confirm the input; it was not replayed.',
+            { phase: delivery === 'queue' ? 'reconcile' : 'steering', promptID: id }
+        );
 }
 
-async function stop() {
-    if (stopping || finished) return;
+function steer(text) {
+    submissions = submissions
+        .then(async () => {
+            if (stopping || terminalError) return;
+            if (finished || outcome) {
+                fail('opencode.steering_unsubmitted', 'OpenCode ended before accepting a follow-up.', {
+                    phase: 'steering'
+                });
+                return;
+            }
+            await submit(text, `msg_${randomBytes(13).toString('hex')}`, 'steer');
+        })
+        .finally(notify);
+}
+
+function stop() {
+    if (finished || stopTask) return stopTask;
     stopping = true;
-    if (runner) {
+    stopTask = (async () => {
         await submissions;
-        await jobCheck;
-        await pollJobs();
-        runner.kill('SIGINT');
-    } else {
-        server?.kill();
+        if (!path || !submitting) return;
+        for (let id of ownedInputs) {
+            if (deliveredInputs.has(id)) continue;
+            let response = await request(`${path}/inbox/${encodeURIComponent(id)}`, 'DELETE').catch(() => null);
+            if (!response?.ok) {
+                fail('opencode.cancel_unverified', 'OpenCode did not confirm cancellation of the pending input.', {
+                    phase: 'run',
+                    promptID: id
+                });
+                continue;
+            }
+            let message = (await read(`${path}/message/${encodeURIComponent(id)}`).catch(() => null))?.data;
+            if (message?.id === id) deliveredInputs.add(id);
+        }
+        for (let job of jobs.values()) {
+            if (job.status !== 'running' || shared) continue;
+            job.cancelReason = 'cancelled';
+            await request(`/api/experimental/job/${encodeURIComponent(job.native.id)}/cancel`, 'POST').catch(() => {});
+        }
+        if (promoted && executionOwned && executionActive && !shared) {
+            await request(`${path}/interrupt`, 'POST').catch(() => {});
+        }
+        // An inbox cancellation does not interrupt the preceding execution.
+        let active = await read('/api/session/active').catch(() => null);
+        if (executionActive || active?.data?.[session] !== undefined) {
+            if (!executionOwned || shared) emit({ type: 'native.stop_wait', sessionID: session });
+            await request(
+                `/api/experimental/session/${encodeURIComponent(session)}/wait`,
+                'POST',
+                undefined,
+                AbortSignal.timeout(fallbackRuntime)
+            ).catch(() => null);
+        }
+    })().finally(notify);
+    notify();
+    return stopTask;
+}
+
+async function history() {
+    let messages = [];
+    let query = 'order=desc';
+    while (true) {
+        let page = await read(`${path}/message?limit=200&${query}`);
+        if (!page?.data.length) return null;
+        for (let message of page.data) {
+            if (message.id === promptID && message.type === 'user') return messages.reverse();
+            messages.push(message);
+        }
+        if (!page.cursor?.next) return null;
+        query = `cursor=${encodeURIComponent(page.cursor.next)}`;
     }
+}
+
+async function reconcile() {
+    let records = await history().catch(() => null);
+    if (!records) return false;
+    admittedPrompt();
+    promoted = true;
+    deliveredInputs.add(promptID);
+    let verified = false;
+    let other = false;
+    for (let message of records) {
+        if (message.type === 'idle') {
+            verified = message.outcome === 'succeeded';
+            if (!verified && !terminalError && !stopping) {
+                terminalError = true;
+                emit({
+                    type: 'error',
+                    nativeOutcome: message.outcome,
+                    error: message.error ?? { type: 'aborted', message: `OpenCode execution ${message.outcome}.` }
+                });
+            }
+            if (!verified) break;
+            continue;
+        }
+        if (message.type === 'user' || message.type === 'synthetic') {
+            if (ownedInputs.has(message.id) || (message.type === 'synthetic' && ownsNotice(message.metadata))) {
+                if (ownedInputs.has(message.id)) deliveredInputs.add(message.id);
+                verified = false;
+            } else if (message.type === 'user' && message.metadata?.automation?.id && !verified) {
+                await reportNativeInput({ id: message.id, payload: message, created: message.time?.created });
+            } else {
+                if (!verified) other = true;
+                break;
+            }
+            continue;
+        }
+        if (message.type === 'shell') {
+            if (!verified) other = true;
+            break;
+        }
+        if (message.type !== 'assistant') continue;
+        if (verified) break;
+        let timestamp = message.time.completed ?? message.time.created;
+        step(message.id, message.time.created);
+        let ordinals = { text: 0, reasoning: 0 };
+        for (let part of message.content ?? []) {
+            if (part.type === 'tool') renderTool(message.id, part, timestamp);
+            else if (part.type === 'text' || part.type === 'reasoning') {
+                let ordinal = ordinals[part.type]++;
+                renderText(message.id, part.type, ordinal, part.text, timestamp, true);
+            }
+        }
+        if (message.finish && message.time.completed !== undefined) finishStep(message.id, message, timestamp);
+        if (message.error && !terminalError && !stopping && message.time.completed !== undefined) {
+            terminalError = true;
+            emit({ type: 'error', error: message.error });
+        }
+    }
+    return verified && !other && [...ownedInputs].every(id => deliveredInputs.has(id));
 }
 
 process.once('SIGINT', () => void stop());
@@ -575,25 +1006,19 @@ try {
     let followups = (async () => {
         for await (let line of messages) {
             let message = JSON.parse(line);
-            if (message.stop) await stop();
-            if (!message.text || stopping) continue;
-            if (finished) {
-                if (!terminalError && acceptingNativeInputs)
-                    fail('opencode.steering_unsubmitted', 'OpenCode ended before accepting a follow-up.', {
-                        phase: 'steering'
-                    });
+            if (message.stop) {
+                await stop();
                 continue;
             }
-            if (session) submit(message.text);
+            if (!message.text || stopping) continue;
+            if (promoted) steer(message.text);
             else waiting.push(message.text);
         }
         await stop();
     })();
-    // A client may stop while the private server is still starting.
     void followups.catch(() => stop());
-    if (!binary.includes('/')) {
+    if (!binary.includes('/'))
         binary = execFileSync('/bin/sh', ['-c', 'command -v "$1"', 'sh', binary], { encoding: 'utf8' }).trim();
-    }
     binary = resolve(binary);
     let profile = execFileSync(binary, ['debug', 'paths', 'data'], {
         env: environment,
@@ -615,212 +1040,211 @@ try {
     await writeFile(join(clientDirectory, 'opencode'), `#!/bin/sh\nexec ${command} "$@"\n`, { mode: 0o700 });
     await symlink('opencode', join(clientDirectory, 'opencode2'));
     environment.PATH = [clientDirectory, environment.PATH].filter(Boolean).join(delimiter);
-    if (stopping) throw new Error('OpenCode stopped before submission.');
+    if (stopping) throw new Error();
     await startServer();
     await prepareWebSearch();
-    if (stopping) throw new Error('OpenCode stopped before submission.');
-    // Native service discovery also covers clients that invoke the executable directly.
+    if (stopping) throw new Error();
     let info = await read('/api/info');
     if (!Number.isInteger(info?.pid) || info.pid <= 0 || typeof info.version !== 'string') throw new Error();
     await writeFile(
         registration,
         JSON.stringify({ url: endpoint.href, pid: info.pid, version: info.version, password }),
-        {
-            mode: 0o600
-        }
+        { mode: 0o600 }
     );
-    if (!requestedSession) {
-        let continuing = args.indexOf('--continue');
-        if (continuing !== -1) {
-            try {
-                let location = await read('/api/location');
-                if (typeof location?.directory !== 'string' || location.directory === '') throw new Error();
-                let query = new URLSearchParams({
-                    directory: location.directory,
-                    parentID: 'null',
-                    archived: 'false',
-                    order: 'desc',
-                    limit: '1'
-                });
-                let page = await read(`/api/session?${query}`);
-                let latest = page.data[0];
-                if (latest && (latest.location.directory !== location.directory || typeof latest.id !== 'string'))
-                    throw new Error();
-                requestedSession = latest?.id;
-                args.splice(continuing, 1);
-            } catch {
-                // Let the native runner resolve the session if its selection API is unavailable.
-            }
+    let location = await read('/api/location');
+    if (typeof location?.directory !== 'string' || !location.directory) throw new Error();
+    directory = location.directory;
+    session = options.sessionID;
+    if (!session && options.resume) {
+        let query = new URLSearchParams({
+            directory: location.directory,
+            parentID: 'null',
+            archived: 'false',
+            order: 'desc',
+            limit: '1'
+        });
+        session = (await read(`/api/session?${query}`))?.data[0]?.id;
+    }
+    session ??= `ses_${randomBytes(13).toString('hex')}`;
+    path = `/api/session/${encodeURIComponent(session)}`;
+    let target = (await read(path))?.data;
+    if (!target) {
+        let created = await request('/api/session', 'POST', {
+            id: session,
+            location: { directory: location.directory },
+            model: options.model,
+            agent: options.agent
+        });
+        if (!created.ok) throw new Error();
+        target = (await created.json()).data;
+    }
+    if (target?.id !== session || target.location?.directory !== location.directory)
+        throw new Error('OpenCode session location mismatch.');
+    ownedSessions.add(session);
+    let modelChanged =
+        options.model &&
+        (target.model?.providerID !== options.model.providerID ||
+            target.model?.id !== options.model.id ||
+            (target.model?.variant ?? 'default') !== (options.model.variant ?? 'default'));
+    let agentChanged = options.agent && target.agent !== options.agent;
+    if (modelChanged || agentChanged) {
+        let nativeActive = await read('/api/session/active');
+        if (nativeActive?.data?.[session] !== undefined) {
+            fail('opencode.target_busy', 'OpenCode cannot change the model or agent of an active native session.', {
+                phase: 'startup'
+            });
+            await request(
+                `/api/experimental/session/${encodeURIComponent(session)}/wait`,
+                'POST',
+                undefined,
+                AbortSignal.timeout(fallbackRuntime)
+            ).catch(() => null);
+            throw new Error();
         }
-        if (!args.includes('--continue')) {
-            // The native CLI creates a missing explicitly named session with this ID.
-            requestedSession ??= `ses_${randomBytes(13).toString('hex')}`;
-            args.push('--session', requestedSession);
-        }
+    }
+    if (modelChanged) {
+        let selected = await request(`${path}/model`, 'POST', { model: options.model });
+        if (!selected.ok) throw new Error();
+    }
+    if (agentChanged) {
+        let selected = await request(`${path}/agent`, 'POST', { agent: options.agent });
+        if (!selected.ok) throw new Error();
+    }
+    let files = [];
+    for (let file of options.files ?? []) {
+        let target = resolve(file);
+        let metadata = await stat(target);
+        if (!metadata.isFile() || metadata.size > 10 * 1024 * 1024) throw new Error('Invalid OpenCode attachment.');
+        files.push({ uri: pathToFileURL(target).href, name: basename(target) });
     }
     await watchRun();
-    if (stopping) throw new Error('OpenCode stopped before submission.');
-    runner = spawn(binary, [...args, '--server', endpoint.href], { env: environment });
-    let directory = new URLSearchParams({ 'location[directory]': process.cwd() });
-    void read(`/api/form?${directory}`)
-        .then(result => Promise.all((result?.data ?? []).map(cancelGlobalForm)))
-        .catch(() => {});
-    runner.stderr.pipe(process.stderr);
-    createInterface({ input: runner.stdout }).on('line', line => {
-        let event;
-        try {
-            event = JSON.parse(line);
-        } catch {
-            return;
-        }
-        if (event.sessionID && (session ?? requestedSession) && event.sessionID !== (session ?? requestedSession)) {
-            if (!terminalError)
-                fail('opencode.session_mismatch', 'OpenCode reported a different session.', { phase: 'run' });
-            runner.kill('SIGINT');
-            return;
-        }
-        if (event.type === 'error') terminalError = true;
-        if (event.sessionID) bindSession(event.sessionID);
-        if (event.type === 'step_finish' && typeof event.part?.messageID === 'string') {
-            renderedReplies.add(event.part.messageID);
-        }
-        if (event.type === 'background_wait') {
-            for (let job of event.jobs) trackJob(job.id).attached ??= Date.now();
-            void pollJobs();
-        }
-        if (event.type === 'tool_use' && ['bash', 'shell'].includes(event.part?.tool)) {
-            let state = event.part.state;
-            let metadata = state.metadata?.metadata ?? state.metadata;
-            if (metadata?.shellID && (metadata.status === 'running' || state.input?.background === true)) {
-                // OpenCode uses the same ID for the shell and its background job.
-                let job = trackJob(metadata.shellID);
-                job.attached ??= Date.now();
-                job.runtime = state.input?.background === true ? Number(state.input.timeout) : 0;
-                void pollJobs();
+    let active = await read('/api/session/active');
+    if (active?.data?.[session] !== undefined) {
+        executionActive = true;
+        precedingInput = true;
+    }
+    await settlePendingRequests();
+    if (stopping || terminalError || streamLost) throw new Error();
+    context('prepared');
+    submitting = true;
+    submissions = submit(JSON.parse(initial.value).text, promptID, 'queue', files);
+    await submissions;
+    while (!stopping && !terminalError && !streamLost) {
+        let eventSignal = changed;
+        if (outcome) {
+            await submissions;
+            await reconcileJobs();
+            if (waiting.length) {
+                fail('opencode.steering_unsubmitted', 'OpenCode ended before accepting a follow-up.', {
+                    phase: 'steering'
+                });
+                break;
             }
+            let pendingSteers = [...ownedInputs].some(id => !deliveredInputs.has(id) && !cancelledInputs.has(id));
+            let pendingJobs = [...jobs.values()].some(job => !job.status || job.status === 'running');
+            if (!pendingSteers && !pendingJobs && background) {
+                let nativeJobs = await read(
+                    `/api/experimental/job?sessionID=${encodeURIComponent(session)}&descendants=true`
+                );
+                let inbox = await read(`${path}/inbox`);
+                let active = await read('/api/session/active');
+                pendingJobs =
+                    nativeJobs?.data.some(job => jobs.has(job.id)) ||
+                    inbox?.data.some(item => item.type === 'synthetic' && ownsNotice(item.payload?.metadata)) ||
+                    (active?.data?.[session] !== undefined && executionOwned);
+            }
+            if (!pendingSteers && !pendingJobs && outcome) break;
         }
-        if (event.type === 'reasoning' && reasoningParts.has(event.part.id)) {
-            event.part.id = reasoningParts.get(event.part.id);
+        await eventSignal;
+    }
+    if (streamLost && !stopping && !terminalError && submitting) {
+        // A local server does not retain the live event log. Reattach once and use only persisted output.
+        recovering = true;
+        context('detached');
+        events.abort();
+        events = new AbortController();
+        streamLost = false;
+        try {
+            await watchRun();
+            await settlePendingRequests();
+            if (!terminalError && !stopping) {
+                await request(
+                    `/api/experimental/session/${encodeURIComponent(session)}/wait`,
+                    'POST',
+                    undefined,
+                    AbortSignal.timeout(fallbackRuntime)
+                ).catch(() => null);
+            }
+        } catch {
+            // The message projection is still authoritative if the event stream cannot be restored.
         }
-        emit(event);
-    });
-    let closed = once(runner, 'close');
-    runner.stdin.on('error', () => {});
-    runner.stdin.end(JSON.parse(initial.value).text);
-    let timer = setInterval(() => {
-        if (!stopping) void pollJobs();
-    }, 750);
-    let [code] = await Promise.race([closed, followups.then(() => closed)]).finally(() => clearInterval(timer));
+    }
+    if (stopping) await stopTask;
     finished = true;
     await submissions;
-    await jobCheck;
-    await pollJobs();
-    for (
-        let settleBy = Date.now() + 4000;
-        [...jobs.values()].some(job => job.attached && job.kind && (!job.status || job.status === 'running')) &&
-        Date.now() < settleBy;
-    ) {
-        await sleep(200);
-        await pollJobs();
+    await reconcileJobs();
+    let verified = submitting && (await reconcile());
+    if (submitting && (expectedJobs.size || expectedChildren.size)) {
+        let registered =
+            (
+                await read(`/api/experimental/job?sessionID=${encodeURIComponent(session)}&descendants=true`).catch(
+                    () => null
+                )
+            )?.data ?? [];
+        for (let job of registered) {
+            if (expectedJobs.has(job.id) || expectedChildren.has(job.childSessionID)) updateJob(job, true);
+        }
+        await reconcileJobs();
+        if (
+            [...expectedJobs].some(id => !jobs.has(id)) ||
+            [...expectedChildren].some(id => ![...jobs.values()].some(job => job.native.childSessionID === id))
+        ) {
+            if (!terminalError && !stopping)
+                fail('opencode.background.lost', 'OpenCode did not confirm an identified native background job.', {
+                    phase: 'background'
+                });
+        }
     }
-    let owned = [...jobs.values()].filter(job => job.attached);
-    for (let job of owned) {
-        if (!job.status || job.status === 'running') reportJob(job, job.cancelReason ?? 'lost', 'unconfirmed');
-    }
-    let failure = owned.find(job => job.status !== 'completed');
-    if (failure && !terminalError && !stopping) {
+    let failure = [...jobs.values()].find(job => job.status !== 'completed');
+    if (failure && !terminalError && !stopping)
         fail(
-            `opencode.background.${failure.status}`,
-            `OpenCode background work did not complete successfully (${failure.status}).`,
-            {
-                phase: 'background'
-            }
+            `opencode.background.${failure.status ?? 'lost'}`,
+            'OpenCode background work did not complete successfully.',
+            { phase: 'background' }
         );
-    }
-    if (waiting.length && !stopping && !terminalError) {
-        fail('opencode.steering_unsubmitted', 'OpenCode ended before accepting a follow-up.', { phase: 'steering' });
-    }
-    if (prompt?.active && !stopping) {
-        await Promise.race([executionEnded, sleep(2500, undefined, { ref: false })]);
-    }
-    if (code === 0 && !terminalError && !stopping && steeringInputs.size) {
-        // Admission is not completion: a late steer can wake a successor after the CLI settles.
-        let query = 'order=desc';
-        let outcome;
-        let pending = new Set(steeringInputs);
-        try {
-            while (pending.size) {
-                let page = await read(`/api/session/${encodeURIComponent(session)}/message?limit=200&${query}`);
-                if (!page?.data.length) break;
-                for (let message of page.data) {
-                    if (message.type === 'idle') outcome = { message, rendered: true };
-                    if (
-                        message.type === 'assistant' &&
-                        message.finish &&
-                        message.time?.completed !== undefined &&
-                        outcome &&
-                        !renderedReplies.has(message.id)
-                    ) {
-                        outcome.rendered = false;
-                    }
-                    if (message.type !== 'user' || !pending.has(message.id) || !outcome) continue;
-                    if (outcome.message.outcome !== 'succeeded') {
-                        terminalError = true;
-                        emit({
-                            type: 'error',
-                            phase: 'steering',
-                            promptID: message.id,
-                            error: outcome.message.error ?? {
-                                type: 'opencode.steering_interrupted',
-                                message: 'OpenCode did not complete the follow-up.'
-                            }
-                        });
-                        break;
-                    }
-                    if (outcome.rendered) pending.delete(message.id);
-                }
-                if (terminalError || !page.cursor?.next || page.data.some(message => message.id === prompt?.id)) break;
-                query = `cursor=${encodeURIComponent(page.cursor.next)}`;
-            }
-        } catch {
-            // A lost history response cannot confirm a distinct native execution.
-        }
-        if (pending.size && !terminalError) {
-            fail(
-                'opencode.steering_unverified',
-                'OpenCode did not confirm completion of the follow-up; it was not replayed.',
-                {
-                    phase: 'steering',
-                    promptID: pending.values().next().value
-                }
-            );
-        }
-    }
-    acceptingNativeInputs = false;
-    await nativeInputReports;
-    if (code === 0 && !terminalError && !stopping) {
-        emit({ type: 'run_complete' });
-    }
-    process.exitCode = terminalError || stopping ? 1 : (code ?? 1);
+    if (!terminalError && !stopping && !verified)
+        fail(
+            'opencode.unverified_turn',
+            'OpenCode exited without a verified successful turn; the prompt was not replayed.',
+            { phase: 'reconcile' }
+        );
+    successful = !terminalError && !stopping && verified;
+    process.exitCode = terminalError || stopping ? 1 : 0;
 } catch {
-    if (!terminalError && (!stopping || !runner)) {
+    if (!terminalError && (!stopping || !submitting))
         fail(
-            runner ? 'opencode.delivery_unverified' : stopping ? 'opencode.startup_interrupted' : 'opencode.startup',
-            runner
-                ? 'OpenCode lost its runner connection; the prompt was not replayed.'
+            submitting
+                ? 'opencode.delivery_unverified'
                 : stopping
-                  ? 'OpenCode was interrupted before the prompt was submitted.'
-                  : 'OpenCode could not prepare its private headless server; no prompt was submitted.',
-            { phase: runner ? 'reconcile' : 'startup' }
+                  ? 'opencode.startup_interrupted'
+                  : 'opencode.startup',
+            submitting
+                ? 'OpenCode lost its native client connection; the prompt was not replayed.'
+                : 'OpenCode could not prepare its private headless server; no prompt was submitted.',
+            { phase: submitting ? 'reconcile' : 'startup' }
         );
-    }
     process.exitCode = 1;
-    runner?.kill('SIGINT');
 } finally {
+    if (submitting) context('detached');
     events.abort();
+    for (let job of jobs.values()) {
+        clearTimeout(job.timer);
+        clearTimeout(job.confirmationTimer);
+    }
     input.close();
     process.stdin.destroy();
     await shutdownServer().finally(async () => {
         if (clientDirectory) await rm(clientDirectory, { recursive: true, force: true });
     });
+    if (successful) emit({ type: 'run_complete' });
 }

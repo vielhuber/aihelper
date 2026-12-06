@@ -1137,7 +1137,7 @@ class Test extends \PHPUnit\Framework\TestCase
         }
     }
 
-    function test__opencode_uses_json_mode_and_maps_variant(): void
+    function test__opencode_uses_native_options_and_maps_variant(): void
     {
         $this->skipOnCi();
         $harness = (new \ReflectionClass(\vielhuber\aihelper\ai_opencode::class))->newInstanceWithoutConstructor();
@@ -1147,9 +1147,15 @@ class Test extends \PHPUnit\Framework\TestCase
         $args = (new \ReflectionMethod(\vielhuber\aihelper\ai_opencode::class, 'buildArgs'))->invoke($harness);
         $environment = (new \ReflectionMethod(\vielhuber\aihelper\ai_opencode::class, 'harnessEnvironmentOverrides'))->invoke($harness);
 
+        $this->assertSame('5400', $args[2]);
         $this->assertSame(
-            ['5400', 'run', '--continue', '--format', 'json', '--auto', '--thinking', '--log-level', 'error', '--model', 'opencode-go/glm-5.2#high'],
-            array_slice($args, offset: 2)
+            [
+                'sessionID' => null,
+                'resume' => true,
+                'model' => ['providerID' => 'opencode-go', 'id' => 'glm-5.2', 'variant' => 'high'],
+                'files' => []
+            ],
+            json_decode($args[3], associative: true, flags: JSON_THROW_ON_ERROR)
         );
         $this->assertSame('opencode.mjs', basename($args[0]));
         $this->assertSame('opencode', basename($args[1]));
@@ -6750,7 +6756,8 @@ PHP;
     public function test__stream_events_opencode_cli_tool_use_is_an_activity_not_reasoning(): void
     {
         $provider = $this->streamEventProvider('opencode');
-        $this->assertContains('--thinking', (new ReflectionMethod($provider, 'buildArgs'))->invoke($provider));
+        $args = (new ReflectionMethod($provider, 'buildArgs'))->invoke($provider);
+        $this->assertSame('opencode.mjs', basename($args[0]));
         $result = (object) ['result' => (object) ['content' => []]];
         $events = $this->captureStreamEvents(function () use ($provider, $result): void {
             (new ReflectionMethod($provider, 'handleEvent'))->invoke($provider, [
