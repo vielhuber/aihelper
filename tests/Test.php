@@ -1043,11 +1043,6 @@ class Test extends \PHPUnit\Framework\TestCase
                 'legacy' => ['exec', 'resume', '--last'],
                 'fresh_absent' => ['resume', '--last'],
                 'resume' => ['exec', 'resume', 'native-session']
-            ],
-            'opencode' => [
-                'legacy' => ['--continue'],
-                'fresh_absent' => ['--continue', '--session'],
-                'resume' => ['--session', 'native-session']
             ]
         ];
 
@@ -1074,6 +1069,19 @@ class Test extends \PHPUnit\Framework\TestCase
                 $positions[] = $position;
             }
             $this->assertSame($positions, array_values(array_unique($positions)));
+        }
+
+        foreach ([[], ['cli_resume_latest' => false], ['cli_session_id' => 'native-session']] as $options) {
+            $harness = aihelper::create(
+                provider: 'opencode',
+                cli_session_id: $options['cli_session_id'] ?? null,
+                cli_resume_latest: $options['cli_resume_latest'] ?? true
+            );
+            $args = (new \ReflectionMethod($harness, 'buildArgs'))->invoke($harness);
+            $request = json_decode($args[3], associative: true, flags: JSON_THROW_ON_ERROR);
+            $this->assertSame($options['cli_session_id'] ?? null, $request['sessionID']);
+            $this->assertSame($options['cli_resume_latest'] ?? true, $request['resume']);
+            $this->assertSame($options['cli_session_id'] ?? null, $harness->getCliSessionId());
         }
     }
 
@@ -1268,51 +1276,6 @@ class Test extends \PHPUnit\Framework\TestCase
             ) {
                 $home = sys_get_temp_dir() . '/aihelper-opencode-v2-' . bin2hex(random_bytes(8));
                 mkdir($home . '/opencode/data/opencode', 0700, true);
-                $connection = new PDO('sqlite:' . $home . '/opencode/data/opencode/opencode.db');
-                $connection->exec(
-                    'CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, seq INTEGER, data TEXT)'
-                );
-                $insert = $connection->prepare('INSERT INTO session_message VALUES (?, ?, ?, ?, ?)');
-                $insert->execute(['user', 'fixture-session', 'user', 0, '{}']);
-                $insert->execute([
-                    'first-answer',
-                    'fixture-session',
-                    'assistant',
-                    1,
-                    json_encode([
-                        'finish' => 'tool-calls',
-                        'cost' => 0.1,
-                        'tokens' => ['input' => 50, 'output' => 5]
-                    ])
-                ]);
-                $insert->execute([
-                    'answer',
-                    'fixture-session',
-                    'assistant',
-                    2,
-                    json_encode([
-                        'finish' => $scenario === 'incomplete' ? 'length' : 'stop',
-                        'time' => ['completed' => 1],
-                        'cost' => 0.25,
-                        'tokens' => ['input' => 100, 'output' => 20, 'cache' => ['read' => 40, 'write' => 10]]
-                    ])
-                ]);
-                if ($scenario === 'later-turn') {
-                    $insert->execute(['next-user', 'fixture-session', 'user', 3, '{}']);
-                }
-                if (!in_array($scenario, ['missing', 'remote-missing'], true)) {
-                    $insert->execute([
-                        'idle',
-                        'fixture-session',
-                        'idle',
-                        4,
-                        json_encode([
-                            'outcome' => in_array($scenario, ['interrupted', 'failed'], true) ? $scenario : 'succeeded'
-                        ])
-                    ]);
-                }
-                $insert = null;
-                $connection = null;
                 $helper = new class ($home, $stream, $scenario) extends \vielhuber\aihelper\ai_opencode {
                     public function __construct(private string $fixtureHome, bool $stream, private string $scenario)
                     {
@@ -1362,6 +1325,7 @@ class Test extends \PHPUnit\Framework\TestCase
                     {
                         $messageId = $this->scenario === 'other-message' ? 'not-this-turn' : 'answer';
                         $events = [
+                            ['type' => 'prompt_admitted', 'sessionID' => 'fixture-session', 'promptID' => 'user'],
                             [
                                 'type' => 'step_start',
                                 'sessionID' => 'fixture-session',
@@ -1380,12 +1344,47 @@ class Test extends \PHPUnit\Framework\TestCase
                                 'sessionID' => 'fixture-session',
                                 'part' => ['messageID' => $messageId]
                             ],
-                            ['type' => 'text', 'part' => ['text' => 'Done.']]
+                            ['type' => 'text', 'part' => ['text' => 'Done.']],
+                            [
+                                'type' => 'step_finish',
+                                'part' => [
+                                    'reason' => $this->scenario === 'incomplete' ? 'length' : 'stop',
+                                    'messageID' => $messageId,
+                                    'cost' => 0.25,
+                                    'tokens' => [
+                                        'input' => 100,
+                                        'output' => 20,
+                                        'cache' => ['read' => 40, 'write' => 10]
+                                    ]
+                                ]
+                            ]
                         ];
-                        if ($this->scenario === 'aborted-event') {
-                            $events[] = ['type' => 'step_finish', 'part' => ['reason' => 'stop']];
+                        if (
+                            in_array(
+                                $this->scenario,
+                                ['interrupted', 'failed', 'other-message', 'later-turn'],
+                                strict: true
+                            )
+                        ) {
+                            $events[] = [
+                                'type' => 'error',
+                                'phase' => 'reconcile',
+                                'nativeOutcome' => in_array($this->scenario, ['interrupted', 'failed'], strict: true)
+                                    ? $this->scenario
+                                    : null,
+                                'error' => [
+                                    'type' => 'opencode.unverified_turn',
+                                    'message' => 'Unverified native outcome.'
+                                ]
+                            ];
                         }
-                        if ($this->scenario !== 'failed-exit') {
+                        if (
+                            in_array(
+                                $this->scenario,
+                                ['succeeded', 'remote-succeeded', 'incomplete', 'aborted', 'aborted-event'],
+                                strict: true
+                            )
+                        ) {
                             $events[] = ['type' => 'run_complete'];
                         }
                         return [
@@ -1433,7 +1432,10 @@ class Test extends \PHPUnit\Framework\TestCase
     {
         $helper = aihelper::create(provider: 'opencode', model: 'opencode-go/glm-5.2', effort: 'minimal');
         $args = (new ReflectionMethod($helper, 'buildArgs'))->invoke($helper);
-        $this->assertSame('opencode-go/glm-5.2', $args[array_search('--model', $args, true) + 1]);
+        $this->assertSame(
+            ['providerID' => 'opencode-go', 'id' => 'glm-5.2'],
+            json_decode($args[3], associative: true, flags: JSON_THROW_ON_ERROR)['model']
+        );
     }
 
     public function testConsecutiveRunsStartNewStreamsAfterAnUnverifiedTurn(): void
@@ -3334,7 +3336,10 @@ class Test extends \PHPUnit\Framework\TestCase
             $this->assertSame(51200, $synthetic->models[0]['context_length']);
             $this->assertSame(['low', 'xhigh'], $synthetic->models[0]['efforts']);
             $args = (new ReflectionMethod($synthetic, 'buildArgs'))->invoke($synthetic);
-            $this->assertContains('synthetic/hf:sample/first#xhigh', $args);
+            $this->assertSame(
+                ['providerID' => 'synthetic', 'id' => 'hf:sample/first', 'variant' => 'xhigh'],
+                json_decode($args[3], associative: true, flags: JSON_THROW_ON_ERROR)['model']
+            );
 
             $empty = aihelper::create(provider: 'opencode', cli_auth_home: $home . '/empty');
             $this->assertSame([], $empty->models);
@@ -3344,8 +3349,14 @@ class Test extends \PHPUnit\Framework\TestCase
                 $harness->setCliStorage($home . '/chat', $home . '/synthetic');
                 $this->assertSame(array_column($synthetic->models, 'name'), array_column($harness->models, 'name'));
             }
-            $this->assertContains('synthetic/hf:sample/first', (new ReflectionMethod($go, 'buildArgs'))->invoke($go));
-            $this->assertContains('opencode-go/kimi-k3', (new ReflectionMethod($explicit, 'buildArgs'))->invoke($explicit));
+            $args = (new ReflectionMethod($go, 'buildArgs'))->invoke($go);
+            $model = json_decode($args[3], associative: true, flags: JSON_THROW_ON_ERROR)['model'];
+            $this->assertSame('synthetic', $model['providerID']);
+            $this->assertSame('hf:sample/first', $model['id']);
+            $args = (new ReflectionMethod($explicit, 'buildArgs'))->invoke($explicit);
+            $model = json_decode($args[3], associative: true, flags: JSON_THROW_ON_ERROR)['model'];
+            $this->assertSame('opencode-go', $model['providerID']);
+            $this->assertSame('kimi-k3', $model['id']);
 
             putenv('XDG_DATA_HOME=' . $home . '/synthetic/opencode/data');
             $native = new $fixture(cli_workdir: $home . '/workspace-not-yet-created');
