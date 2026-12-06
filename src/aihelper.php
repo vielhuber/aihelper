@@ -1787,6 +1787,206 @@ abstract class aihelper
     }
 
     /**
+     * Read completed, exclusively automatic replies from one isolated native session without starting OpenCode.
+     */
+    public static function getOpenCodeAutomationTurns(
+        string $cli_session_home,
+        string $session_id,
+        int $after_sequence = 0
+    ): ?array {
+        if (trim($cli_session_home) === '' || trim($session_id) === '' || $after_sequence < 0) {
+            throw new \InvalidArgumentException('An explicit session profile and a non-negative cursor are required.');
+        }
+        $database = self::getOpenCodeDatabasePath($cli_session_home);
+        if ($database === null) {
+            return null;
+        }
+        try {
+            $connection = new \PDO(
+                'sqlite:file:' . str_replace('%2F', replace: '/', subject: rawurlencode($database)) . '?mode=ro',
+                options: [\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION]
+            );
+            $connection->beginTransaction();
+            $session = $connection->prepare('SELECT parent_id FROM session_v2 WHERE id = :session');
+            $session->execute(['session' => $session_id]);
+            $session = $session->fetch(\PDO::FETCH_ASSOC);
+            if ($session === false) {
+                return null;
+            }
+            $children = $connection->prepare('SELECT id FROM session_v2 WHERE parent_id = :session ORDER BY id');
+            $children->execute(['session' => $session_id]);
+            $childSessions = $children->fetchAll(\PDO::FETCH_COLUMN);
+            if ($after_sequence !== 0) {
+                $boundary = $connection->prepare(
+                    <<<'SQL'
+                    SELECT 1 FROM session_message AS boundary WHERE session_id = :session AND seq = :sequence
+                    AND ((type = 'idle' AND json_extract(data, '$.outcome') IN ('succeeded', 'failed', 'interrupted'))
+                        OR (type = 'assistant' AND json_extract(data, '$.finish') = 'stop'
+                            AND json_extract(data, '$.time.completed') > 0
+                            AND EXISTS (
+                                SELECT 1 FROM session_message AS following
+                                WHERE following.session_id = boundary.session_id AND following.type = 'user'
+                                    AND following.seq = (
+                                        SELECT MIN(seq) FROM session_message
+                                        WHERE session_id = boundary.session_id AND seq > boundary.seq
+                                            AND type IN ('user', 'synthetic', 'shell', 'assistant', 'idle')
+                                    )
+                                    AND following.time_created > json_extract(boundary.data, '$.time.completed')
+                            )))
+                    SQL
+                );
+                $boundary->execute(['session' => $session_id, 'sequence' => $after_sequence]);
+                if ($boundary->fetchColumn() === false) {
+                    return null;
+                }
+            }
+            $messages = $connection->prepare(
+                <<<'SQL'
+                SELECT id, seq, type, time_created,
+                    json_extract(data, '$.metadata.automation.id') AS automation_id,
+                    json_extract(data, '$.metadata.automation.name') AS automation_name,
+                    json_extract(data, '$.metadata.automation.run') AS automation_run,
+                    json_extract(data, '$.metadata.automation.dueAt') AS due_at,
+                    CASE WHEN type = 'user' AND json_type(data, '$.metadata.automation.id') = 'text'
+                        THEN json_extract(data, '$.text') END AS prompt,
+                    json_extract(data, '$.finish') AS finish,
+                    json_extract(data, '$.time.completed') AS completed_at,
+                    json_extract(data, '$.outcome') AS outcome,
+                    json_extract(data, '$.error.type') AS error_type,
+                    json_extract(data, '$.error.message') AS error_message
+                FROM session_message WHERE session_id = :session AND seq > :sequence ORDER BY seq
+                SQL
+            );
+            $messages->execute(['session' => $session_id, 'sequence' => $after_sequence]);
+            $parts = $connection->prepare(
+                <<<'SQL'
+                SELECT json_extract(part.data, '$.text') FROM session_part AS part
+                JOIN session_message AS message ON message.id = part.message_id AND message.session_id = part.session_id
+                WHERE message.session_id = :session AND message.seq BETWEEN :start AND :end
+                    AND message.type = 'assistant' AND part.type = 'text'
+                ORDER BY message.seq, part.ordinal
+                SQL
+            );
+            $cursor = $after_sequence;
+            $turns = [];
+            $inputs = [];
+            $assistantMessages = [];
+            $exclusive = true;
+            $lastAssistant = null;
+            $settle = static function (array $boundary, ?string $outcome) use (
+                &$cursor,
+                &$turns,
+                &$inputs,
+                &$assistantMessages,
+                &$exclusive,
+                &$lastAssistant,
+                $parts,
+                $session_id,
+                $session
+            ): void {
+                $cursor = (int) $boundary['seq'];
+                if ($exclusive && $inputs !== []) {
+                    $parts->execute(['session' => $session_id, 'start' => $inputs[0]['sequence'], 'end' => $cursor]);
+                    $response = implode(
+                        PHP_EOL . PHP_EOL,
+                        array_filter(
+                            $parts->fetchAll(\PDO::FETCH_COLUMN),
+                            static fn(mixed $text): bool => is_string($text) && $text !== ''
+                        )
+                    );
+                    $turns[] = [
+                        'type' => 'native.automation_turn',
+                        'harness' => 'opencode',
+                        'source' => 'automation',
+                        'id' => $inputs[0]['id'],
+                        'session_id' => $session_id,
+                        'parent_session_id' => $session['parent_id'],
+                        'scope' => 'independent_reply',
+                        'inputs' => $inputs,
+                        'assistant_message_ids' => $assistantMessages,
+                        'response' => $response,
+                        'completion_id' => $boundary['id'],
+                        'completed_at' => (int) ($boundary['completed_at'] ?? $boundary['time_created']),
+                        'execution_outcome' => $outcome,
+                        'status' => $outcome ?? 'reply_completed',
+                        'error' =>
+                            $boundary['error_type'] === null && $boundary['error_message'] === null
+                                ? null
+                                : [
+                                    'type' => $boundary['error_type'],
+                                    'message' => $boundary['error_message']
+                                ],
+                        'sequence' => $cursor
+                    ];
+                }
+                $inputs = [];
+                $assistantMessages = [];
+                $exclusive = true;
+                $lastAssistant = null;
+            };
+            while (true) {
+                $message = $messages->fetch(\PDO::FETCH_ASSOC);
+                if ($message === false) {
+                    break;
+                }
+                if ($message['type'] === 'user') {
+                    // A later input can follow a completed reply before the execution itself becomes idle.
+                    if (
+                        ($lastAssistant['finish'] ?? null) === 'stop' &&
+                        $lastAssistant['completed_at'] > 0 &&
+                        $lastAssistant['completed_at'] < $message['time_created']
+                    ) {
+                        $settle($lastAssistant, outcome: null);
+                    }
+                    $lastAssistant = null;
+                    if (!is_string($message['automation_id']) || $message['automation_id'] === '') {
+                        $exclusive = false;
+                        continue;
+                    }
+                    $inputs[] = [
+                        'id' => $message['id'],
+                        'sequence' => (int) $message['seq'],
+                        'automation_id' => $message['automation_id'],
+                        'automation_name' => $message['automation_name'],
+                        'automation_run' => $message['automation_run'],
+                        'due_at' => $message['due_at'],
+                        'delivered_at' => (int) $message['time_created'],
+                        'text' => $message['prompt']
+                    ];
+                    continue;
+                }
+                if (in_array($message['type'], ['synthetic', 'shell'], strict: true)) {
+                    $exclusive = false;
+                    $lastAssistant = null;
+                }
+                if ($message['type'] === 'assistant') {
+                    if ($inputs === []) {
+                        $exclusive = false;
+                    }
+                    $assistantMessages[] = $message['id'];
+                    $lastAssistant = $message;
+                }
+                if (
+                    $message['type'] === 'idle' &&
+                    in_array($message['outcome'], ['succeeded', 'failed', 'interrupted'], strict: true)
+                ) {
+                    $settle($message, $message['outcome']);
+                }
+            }
+            $connection->commit();
+            return [
+                'session_id' => $session_id,
+                'parent_session_id' => $session['parent_id'],
+                'child_session_ids' => $childSessions,
+                'cursor' => $cursor,
+                'turns' => $turns
+            ];
+        } catch (\PDOException) {
+            return null;
+        }
+    }
+
+    /**
      * Normalize stored v2 messages for both usage reporting and request history.
      */
     protected static function openCodeMessageTable(bool $v2): string
@@ -9081,6 +9281,9 @@ class ai_anthropic extends aihelper
         if ($this->is_harness === true && isset($response->result->native_inputs)) {
             $return['native_inputs'] = $response->result->native_inputs;
         }
+        if ($this->is_harness === true && isset($response->result->native_turn)) {
+            $return['native_turn'] = $response->result->native_turn;
+        }
         if (($response?->result?->error ?? null) !== null) {
             $return['response'] = $this->extractErrorMessage($response) ?? 'Provider request failed.';
             if ($this->is_harness === true && isset($response->result->error->details)) {
@@ -15187,6 +15390,16 @@ class ai_opencode extends ai_harness
         if (isset($turn->native_inputs) && $this->stream_response?->result !== null) {
             $this->stream_response->result->native_inputs = $turn->native_inputs;
         }
+        if (isset($turn->prompt_id)) {
+            $turn->native_turn = [
+                'session_id' => $this->cli_session_id,
+                'prompt_id' => $turn->prompt_id,
+                'assistant_message_ids' => array_keys($turn->assistant_message_ids ?? [])
+            ];
+            if ($this->stream_response?->result !== null) {
+                $this->stream_response->result->native_turn = $turn->native_turn;
+            }
+        }
         $error = $turn->error ?? null;
         if ($error !== null && !in_array($error->details['type'] ?? null, ['unknown', 'opencode.delivery_unverified'], strict: true)) {
             return $result;
@@ -16295,6 +16508,12 @@ class ai_opencode extends ai_harness
             $turn->native_inputs[] = $event;
             $this->emitStreamEvent($event, 'native_input');
             return;
+        }
+        if (
+            in_array($type, ['step_start', 'step_finish', 'text', 'reasoning', 'tool_use'], strict: true) &&
+            is_string($event['part']['messageID'] ?? null)
+        ) {
+            $turn->assistant_message_ids[$event['part']['messageID']] = true;
         }
         if ($type === 'run_complete') {
             $turn->harness_success = ($turn->error ?? null) === null;

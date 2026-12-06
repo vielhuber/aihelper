@@ -71,6 +71,7 @@ let waiting = [];
 let jobs = new Map();
 let reasoningParts = new Map();
 let queuedInputs = new Map();
+let admissions = new Map();
 let pendingDeliveries = new Map();
 let nativeInputReports = Promise.resolve();
 let acceptingNativeInputs = true;
@@ -331,6 +332,7 @@ function reportNativeInput(delivery) {
             session_id: sessionID,
             automation_id: automation.id,
             automation_name: typeof automation.name === 'string' ? automation.name : undefined,
+            automation_run: typeof automation.run === 'number' ? automation.run : undefined,
             text: payload.text,
             scope: 'shared_turn',
             delivered_at: delivery.created,
@@ -347,7 +349,7 @@ async function watchRun() {
             '/api/event?types=experimental.job.updated&types=shell.exited&types=form.created' +
                 '&types=session.inbox.enqueued&types=session.inbox.delivered&types=session.inbox.cancelled' +
                 '&types=session.execution.succeeded&types=session.execution.failed&types=session.execution.interrupted' +
-                '&types=session.reasoning.started&types=session.reasoning.ended',
+                '&types=session.reasoning.started&types=session.reasoning.ended&types=session.step.ended',
             'GET',
             undefined,
             events.signal
@@ -381,24 +383,20 @@ async function watchRun() {
                     continue;
                 }
                 queuedInputs.set(inboxID, null);
-                if (item.type !== 'user' || prompt || !runner) continue;
-                prompt = { id: event.data.inboxID, created: event.created, active: null };
-                bindSession(event.data.sessionID);
-                emit({ type: 'prompt_admitted', sessionID: session, promptID: prompt.id });
-                let directory = new URLSearchParams({ 'location[directory]': process.cwd() });
-                void read(`/api/form?${directory}`)
-                    .then(result => Promise.all((result?.data ?? []).map(cancelGlobalForm)))
-                    .catch(() => {});
+                if (item.type !== 'user' || admissions.has(sessionID) || !runner) continue;
+                admissions.set(sessionID, { id: inboxID, created: event.created, active: null });
+                if (sessionID === targetSession) bindSession(sessionID);
             }
             if (event.type === 'session.inbox.cancelled' || event.type === 'session.inbox.delivered') {
                 let { inboxID, sessionID } = event.data;
+                let admission = admissions.get(sessionID);
                 let queued = queuedInputs.get(inboxID);
                 if (queued === undefined || queued?.sessionID === sessionID) {
                     queuedInputs.set(inboxID, null);
                     if (
                         event.type === 'session.inbox.delivered' &&
                         (!targetSession || sessionID === targetSession) &&
-                        prompt?.active !== false
+                        admission?.active !== false
                     ) {
                         let delivered = {
                             sessionID,
@@ -407,7 +405,7 @@ async function watchRun() {
                             created: event.created,
                             id: event.id
                         };
-                        if (prompt?.active && sessionID === session) {
+                        if (admission?.active && sessionID === session) {
                             reportNativeInput(delivered);
                         } else {
                             let pending = pendingDeliveries.get(sessionID) ?? [];
@@ -418,21 +416,29 @@ async function watchRun() {
                 }
                 if (
                     event.type === 'session.inbox.delivered' &&
-                    prompt?.active === null &&
-                    sessionID === session &&
-                    inboxID === prompt.id
+                    admission?.active === null &&
+                    inboxID === admission.id
                 ) {
-                    prompt.active = true;
+                    admission.active = true;
+                    admission.deliveredAt = event.created;
                     // Inputs delivered before our prompt can still belong to this execution.
-                    for (let delivered of pendingDeliveries.get(session) ?? []) reportNativeInput(delivered);
-                    pendingDeliveries.delete(session);
+                    if (sessionID === session) {
+                        for (let delivered of pendingDeliveries.get(session) ?? []) reportNativeInput(delivered);
+                        pendingDeliveries.delete(session);
+                    }
                 }
             }
-            if (event.type.startsWith('session.execution.')) {
+            let admission = admissions.get(event.data.sessionID);
+            if (event.type === 'session.step.ended' && event.data.finish === 'stop' && !admission?.deliveredAt) {
+                // An earlier automatic reply ended before the caller's prompt was delivered.
                 pendingDeliveries.delete(event.data.sessionID);
-                if (prompt?.active && event.data.sessionID === session) {
-                    prompt.active = false;
-                    markExecutionEnded();
+            }
+            if (event.type.startsWith('session.execution.')) {
+                if (admission?.active) {
+                    admission.active = false;
+                    if (event.data.sessionID === session) markExecutionEnded();
+                } else if (!admission?.deliveredAt) {
+                    pendingDeliveries.delete(event.data.sessionID);
                 }
             }
             if (runner && event.type === 'form.created' && event.location?.directory === process.cwd()) {
@@ -461,7 +467,17 @@ async function watchRun() {
 }
 
 function bindSession(id) {
+    if ((session ?? requestedSession) && id !== (session ?? requestedSession)) return;
     session ??= id;
+    if (!prompt && admissions.has(session)) {
+        prompt = admissions.get(session);
+        emit({ type: 'prompt_admitted', sessionID: session, promptID: prompt.id });
+        if (prompt.deliveredAt !== undefined) {
+            for (let delivered of pendingDeliveries.get(session) ?? []) reportNativeInput(delivered);
+            pendingDeliveries.delete(session);
+        }
+        if (prompt.active === false) markExecutionEnded();
+    }
     if (session && !stopping && !terminalError) {
         for (let text of waiting.splice(0)) submit(text);
     }
@@ -560,9 +576,42 @@ try {
             mode: 0o600
         }
     );
+    if (!requestedSession) {
+        let continuing = args.indexOf('--continue');
+        if (continuing !== -1) {
+            try {
+                let location = await read('/api/location');
+                if (typeof location?.directory !== 'string' || location.directory === '') throw new Error();
+                let query = new URLSearchParams({
+                    directory: location.directory,
+                    parentID: 'null',
+                    archived: 'false',
+                    order: 'desc',
+                    limit: '1'
+                });
+                let page = await read(`/api/session?${query}`);
+                let latest = page.data[0];
+                if (latest && (latest.location.directory !== location.directory || typeof latest.id !== 'string'))
+                    throw new Error();
+                requestedSession = latest?.id;
+                args.splice(continuing, 1);
+            } catch {
+                // Let the native runner resolve the session if its selection API is unavailable.
+            }
+        }
+        if (!args.includes('--continue')) {
+            // The native CLI creates a missing explicitly named session with this ID.
+            requestedSession ??= `ses_${randomBytes(13).toString('hex')}`;
+            args.push('--session', requestedSession);
+        }
+    }
     await watchRun();
     if (stopping) throw new Error('OpenCode stopped before submission.');
     runner = spawn(binary, [...args, '--server', endpoint.href], { env: environment });
+    let directory = new URLSearchParams({ 'location[directory]': process.cwd() });
+    void read(`/api/form?${directory}`)
+        .then(result => Promise.all((result?.data ?? []).map(cancelGlobalForm)))
+        .catch(() => {});
     runner.stderr.pipe(process.stderr);
     createInterface({ input: runner.stdout }).on('line', line => {
         let event;
@@ -571,8 +620,14 @@ try {
         } catch {
             return;
         }
+        if (event.sessionID && (session ?? requestedSession) && event.sessionID !== (session ?? requestedSession)) {
+            if (!terminalError)
+                fail('opencode.session_mismatch', 'OpenCode reported a different session.', { phase: 'run' });
+            runner.kill('SIGINT');
+            return;
+        }
         if (event.type === 'error') terminalError = true;
-        if (event.sessionID && !terminalError) bindSession(event.sessionID);
+        if (event.sessionID) bindSession(event.sessionID);
         if (event.type === 'background_wait') {
             for (let job of event.jobs) trackJob(job.id).attached ??= Date.now();
             void pollJobs();
