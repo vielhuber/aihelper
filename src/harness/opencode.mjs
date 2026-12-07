@@ -68,6 +68,11 @@ let promptID = `msg_${randomBytes(13).toString('hex')}`;
 let path;
 let directory;
 let profileDataDirectory;
+let projectID;
+let automationHistoryReady = false;
+let automationHistoryWork = Promise.resolve();
+let automationHistoryState;
+let lastAutomationSnapshot;
 let stopTask;
 let promotedAt;
 let stopping = false;
@@ -596,6 +601,7 @@ function context(state, event) {
         session_id: session,
         directory,
         profile_data_directory: profileDataDirectory,
+        project_id: projectID,
         prompt_id: promptID,
         native_event_id: event?.id,
         native_sequence: event?.durable?.seq,
@@ -1063,7 +1069,18 @@ async function handleEvent(event) {
         if (status) reportJob(job, status, data.status === 'killed' ? 'confirmed' : undefined);
         return;
     }
-    if (data.sessionID !== session) return;
+    if (data.sessionID !== session) {
+        if (automationHistoryReady && typeof data.sessionID === 'string') {
+            if (event.type === 'session.inbox.delivered') void queueAutomationHistory(data.sessionID, false);
+            if (
+                ['session.execution.succeeded', 'session.execution.failed', 'session.execution.interrupted'].includes(
+                    event.type
+                )
+            )
+                void queueAutomationHistory(data.sessionID);
+        }
+        return;
+    }
     if (event.type === 'session.inbox.enqueued') {
         queuedInputs.set(data.inboxID, data.item);
         if (data.inboxID === promptID) admittedPrompt();
@@ -1275,19 +1292,353 @@ function stop() {
     return stopTask;
 }
 
-async function history() {
+async function nativeMessages(sessionPath, boundaryID) {
     let messages = [];
     let query = 'order=desc';
+    let cursors = new Set();
+    let ids = new Set();
     while (true) {
-        let page = await read(`${path}/message?limit=200&${query}`);
-        if (!page?.data.length) return null;
+        let page = await read(`${sessionPath}/message?limit=200&${query}`);
+        if (!Array.isArray(page?.data)) return null;
+        if (!page.data.length) return boundaryID ? null : { anchor: null, messages: messages.reverse() };
         for (let message of page.data) {
-            if (message.id === promptID && message.type === 'user') return messages.reverse();
+            if (typeof message?.id !== 'string' || !message.id || ids.has(message.id)) return null;
+            ids.add(message.id);
+            if (message.id === boundaryID) return { anchor: message, messages: messages.reverse() };
             messages.push(message);
         }
-        if (!page.cursor?.next) return null;
+        if (!page.cursor?.next) return boundaryID ? null : { anchor: null, messages: messages.reverse() };
+        if (typeof page.cursor.next !== 'string' || cursors.has(page.cursor.next)) return null;
+        cursors.add(page.cursor.next);
         query = `cursor=${encodeURIComponent(page.cursor.next)}`;
     }
+}
+
+async function history() {
+    let result = await nativeMessages(path, promptID);
+    return result?.anchor?.type === 'user' ? result.messages : null;
+}
+
+function automationTarget(record) {
+    if (
+        record?.sessionID !== session ||
+        record.projectID !== projectID ||
+        record.directory !== directory ||
+        record.action?.type !== 'prompt' ||
+        typeof record.action.to?.session !== 'string' ||
+        !record.action.to.session ||
+        record.action.to.session === session ||
+        typeof record.id !== 'string' ||
+        !record.id ||
+        !['active', 'paused', 'done'].includes(record.status) ||
+        !Number.isInteger(record.runCount) ||
+        record.runCount < 0
+    )
+        return null;
+    return {
+        automation_id: record.id,
+        target_session_id: record.action.to.session,
+        status: record.status,
+        run_count: record.runCount,
+        registered: true
+    };
+}
+
+function automationReplies(target, snapshot, authorizedIDs, previousCursor) {
+    let relevant = new Set(['user', 'synthetic', 'shell', 'assistant', 'idle']);
+    let outcomes = ['succeeded', 'failed', 'interrupted'];
+    let nonInput = new Set(['agent', 'model', 'system', 'skill', 'compaction']);
+    let stoppedReply = (message, following) =>
+        message?.type === 'assistant' &&
+        message.finish === 'stop' &&
+        Number.isFinite(message.time?.completed) &&
+        message.time.completed > 0 &&
+        following?.type === 'user' &&
+        message.time.completed < following.time?.created;
+    if (
+        previousCursor &&
+        !(
+            (snapshot.anchor?.type === 'idle' &&
+                outcomes.includes(snapshot.anchor.outcome) &&
+                Number.isFinite(snapshot.anchor.time?.created)) ||
+            stoppedReply(
+                snapshot.anchor,
+                snapshot.messages.find(message => relevant.has(message.type))
+            )
+        )
+    )
+        throw new Error();
+    let cursor = previousCursor ?? null;
+    let turns = [];
+    let inputs = [];
+    let assistants = [];
+    let exclusive = true;
+    let lastAssistant;
+    function settle(boundary, outcome) {
+        if (exclusive && inputs.length) {
+            if (
+                (outcome === 'succeeded' || outcome === null) &&
+                (!assistants.length ||
+                    assistants.at(-1).finish !== 'stop' ||
+                    assistants.some(
+                        message =>
+                            !Number.isFinite(message.time?.completed) || message.time.completed <= 0 || !message.finish
+                    ))
+            )
+                throw new Error();
+            let completedAt = boundary.type === 'idle' ? boundary.time?.created : boundary.time?.completed;
+            if (!Number.isFinite(completedAt) || assistants.some(message => !Array.isArray(message.content)))
+                throw new Error();
+            turns.push({
+                type: 'native.automation_turn',
+                harness: 'opencode',
+                source: 'automation',
+                id: inputs[0].id,
+                owner_session_id: session,
+                session_id: target.id,
+                parent_session_id: target.parentID ?? null,
+                scope: 'independent_reply',
+                inputs,
+                assistant_message_ids: assistants.map(message => message.id),
+                response: assistants
+                    .flatMap(message =>
+                        (message.content ?? [])
+                            .filter(part => part.type === 'text' && typeof part.text === 'string' && part.text)
+                            .map(part => part.text)
+                    )
+                    .join('\n\n'),
+                completion_id: boundary.id,
+                completed_at: completedAt,
+                status: outcome ?? 'reply_completed',
+                execution_outcome: outcome,
+                error: boundary.error
+                    ? { type: boundary.error.type ?? null, message: boundary.error.message ?? null }
+                    : null
+            });
+        }
+        cursor = boundary.id;
+        inputs = [];
+        assistants = [];
+        exclusive = true;
+        lastAssistant = undefined;
+    }
+    for (let message of snapshot.messages) {
+        if (!relevant.has(message.type) && !nonInput.has(message.type)) throw new Error();
+        if (message.type === 'user') {
+            if (stoppedReply(lastAssistant, message)) settle(lastAssistant, null);
+            lastAssistant = undefined;
+            let automation = message.metadata?.automation;
+            if (!authorizedIDs.has(automation?.id)) {
+                exclusive = false;
+                continue;
+            }
+            if (
+                !Number.isInteger(automation.run) ||
+                automation.run < 1 ||
+                !Number.isFinite(automation.dueAt) ||
+                !Number.isFinite(message.time?.created) ||
+                typeof message.text !== 'string' ||
+                (automation.name !== undefined && typeof automation.name !== 'string')
+            )
+                throw new Error();
+            inputs.push({
+                id: message.id,
+                automation_id: automation.id,
+                automation_name: automation.name ?? null,
+                automation_run: automation.run,
+                due_at: automation.dueAt,
+                delivered_at: message.time.created,
+                text: message.text
+            });
+            continue;
+        }
+        if (message.type === 'synthetic' || message.type === 'shell') {
+            exclusive = false;
+            lastAssistant = undefined;
+        }
+        if (message.type === 'assistant') {
+            if (!inputs.length) exclusive = false;
+            assistants.push(message);
+            lastAssistant = message;
+        }
+        if (message.type === 'idle') {
+            if (!outcomes.includes(message.outcome) || !Number.isFinite(message.time?.created)) throw new Error();
+            settle(message, message.outcome);
+        }
+    }
+    return { cursor, turns };
+}
+
+function automationHistoryScope() {
+    return {
+        owner_session_id: session,
+        project_id: projectID,
+        directory,
+        profile_data_directory: profileDataDirectory
+    };
+}
+
+function reportAutomationHistory(status, state, turns, failedTargets = []) {
+    let event = {
+        type: 'native.automation_history',
+        harness: 'opencode',
+        ...automationHistoryScope(),
+        status,
+        state,
+        turns,
+        failed_target_session_ids: failedTargets
+    };
+    let snapshot = JSON.stringify({ status, state, failedTargets });
+    if (turns.length || snapshot !== lastAutomationSnapshot) {
+        lastAutomationSnapshot = snapshot;
+        emit(event);
+    }
+}
+
+async function collectAutomationHistory(onlyTarget, readReplies) {
+    try {
+        let scope = automationHistoryScope();
+        if (typeof projectID !== 'string' || !projectID) throw new Error();
+        let previous = automationHistoryState ??
+            options.automationHistory ?? { ...scope, automation_targets: [], cursors: {} };
+        if (
+            Object.keys(scope).some(key => previous[key] !== scope[key]) ||
+            !Array.isArray(previous.automation_targets) ||
+            !previous.cursors ||
+            typeof previous.cursors !== 'object'
+        )
+            throw new Error();
+        let observed = new Map();
+        for (let mapping of previous.automation_targets) {
+            if (
+                typeof mapping.automation_id !== 'string' ||
+                !mapping.automation_id ||
+                typeof mapping.target_session_id !== 'string' ||
+                !mapping.target_session_id ||
+                mapping.target_session_id === session ||
+                observed.has(mapping.automation_id) ||
+                !['active', 'paused', 'done'].includes(mapping.status) ||
+                !Number.isInteger(mapping.run_count) ||
+                mapping.run_count < 0 ||
+                typeof mapping.registered !== 'boolean'
+            )
+                throw new Error();
+            observed.set(mapping.automation_id, {
+                automation_id: mapping.automation_id,
+                target_session_id: mapping.target_session_id,
+                status: mapping.status,
+                run_count: mapping.run_count,
+                registered: mapping.registered
+            });
+        }
+        let cursors = new Map(Object.entries(previous.cursors));
+        if (
+            [...cursors].some(
+                ([targetID, cursor]) =>
+                    ![...observed.values()].some(mapping => mapping.target_session_id === targetID) ||
+                    (cursor !== null && (typeof cursor !== 'string' || !cursor))
+            )
+        )
+            throw new Error();
+        let registry = await read(
+            `/api/experimental/automation?${new URLSearchParams({ sessionID: session, directory })}`
+        );
+        if (!Array.isArray(registry?.data)) throw new Error();
+        let mappings = new Map();
+        for (let record of registry.data) {
+            if (record.sessionID !== session || record.projectID !== projectID || record.directory !== directory)
+                throw new Error();
+            let mapping = automationTarget(record);
+            if (mapping) mappings.set(mapping.automation_id, mapping);
+        }
+        for (let [id, mapping] of observed) {
+            let current = mappings.get(id);
+            if (current && current.target_session_id !== mapping.target_session_id) throw new Error();
+            if (current) continue;
+            let record = await read(`/api/experimental/automation/${encodeURIComponent(id)}`);
+            if (record !== null) throw new Error();
+            mappings.set(id, { ...mapping, registered: false });
+        }
+        let targets = new Map();
+        let failed = [];
+        for (let mapping of mappings.values()) {
+            if (!targets.has(mapping.target_session_id)) targets.set(mapping.target_session_id, []);
+            targets.get(mapping.target_session_id).push(mapping);
+        }
+        let verifiedMappings = [];
+        let turns = [];
+        for (let [targetID, targetMappings] of targets) {
+            if (
+                onlyTarget &&
+                onlyTarget !== targetID &&
+                targetMappings.every(mapping => observed.has(mapping.automation_id))
+            ) {
+                verifiedMappings.push(...targetMappings);
+                continue;
+            }
+            let verified = false;
+            try {
+                let targetPath = `/api/session/${encodeURIComponent(targetID)}`;
+                let target = (await read(targetPath))?.data;
+                if (
+                    target?.id !== targetID ||
+                    target.projectID !== projectID ||
+                    target.location?.directory !== directory
+                )
+                    throw new Error();
+                verifiedMappings.push(...targetMappings);
+                verified = true;
+                if (readReplies && (!onlyTarget || onlyTarget === targetID)) {
+                    let cursor = cursors.get(targetID) ?? null;
+                    let snapshot = await nativeMessages(targetPath, cursor);
+                    if (!snapshot) throw new Error();
+                    let authorizedIDs = new Set(targetMappings.map(mapping => mapping.automation_id));
+                    let unknownIDs = new Set(
+                        snapshot.messages
+                            .filter(
+                                message =>
+                                    message.type === 'user' && typeof message.metadata?.automation?.id === 'string'
+                            )
+                            .map(message => message.metadata.automation.id)
+                            .filter(id => !authorizedIDs.has(id))
+                    );
+                    for (let id of unknownIDs) {
+                        let record = (await read(`/api/experimental/automation/${encodeURIComponent(id)}`))?.data;
+                        // A new owner timer can appear between the registry and the message snapshot.
+                        // Do not advance past a record whose foreign ownership is not verified.
+                        if (
+                            record?.id !== id ||
+                            typeof record.sessionID !== 'string' ||
+                            record.sessionID === session ||
+                            record.action?.type !== 'prompt' ||
+                            record.action.to?.session !== targetID
+                        )
+                            throw new Error();
+                    }
+                    let result = automationReplies(target, snapshot, authorizedIDs, cursor);
+                    cursors.set(targetID, result.cursor);
+                    turns.push(...result.turns);
+                }
+            } catch {
+                failed.push(targetID);
+                if (!verified)
+                    verifiedMappings.push(...targetMappings.filter(mapping => observed.has(mapping.automation_id)));
+            }
+        }
+        automationHistoryState = {
+            ...scope,
+            automation_targets: verifiedMappings,
+            cursors: Object.fromEntries(cursors)
+        };
+        reportAutomationHistory(failed.length ? 'partial' : 'complete', automationHistoryState, turns, failed);
+    } catch {
+        reportAutomationHistory('unavailable', null, []);
+    }
+}
+
+function queueAutomationHistory(target = null, readReplies = true) {
+    automationHistoryWork = automationHistoryWork.then(() => collectAutomationHistory(target, readReplies));
+    return automationHistoryWork;
 }
 
 async function reconcile() {
@@ -1449,6 +1800,7 @@ try {
     }
     if (target?.id !== session || target.location?.directory !== location.directory)
         throw new Error('OpenCode session location mismatch.');
+    projectID = target.projectID;
     ownedSessions.add(session);
     let modelChanged =
         options.model &&
@@ -1495,6 +1847,8 @@ try {
     await settlePendingRequests();
     if (stopping || terminalError || streamLost) throw new Error();
     context('prepared');
+    automationHistoryReady = true;
+    void queueAutomationHistory();
     submitting = true;
     submissions = submit(JSON.parse(initial.value).text, promptID, 'queue', files);
     await submissions;
@@ -1604,8 +1958,12 @@ try {
         );
     process.exitCode = 1;
 } finally {
-    if (submitting) context('detached');
+    let collectHistory = automationHistoryReady && !stopping;
+    automationHistoryReady = false;
     events.abort();
+    if (collectHistory) await queueAutomationHistory();
+    else await automationHistoryWork;
+    if (submitting) context('detached');
     for (let job of jobs.values()) {
         clearTimeout(job.timer);
         clearTimeout(job.confirmationTimer);

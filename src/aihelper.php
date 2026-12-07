@@ -9544,6 +9544,9 @@ class ai_anthropic extends aihelper
         if ($this->is_harness === true && isset($response->result->native_turn)) {
             $return['native_turn'] = $response->result->native_turn;
         }
+        if ($this->is_harness === true && isset($response->result->native_automation_history)) {
+            $return['native_automation_history'] = $response->result->native_automation_history;
+        }
         if (($response?->result?->error ?? null) !== null) {
             $return['response'] = $this->extractErrorMessage($response) ?? 'Provider request failed.';
             if ($this->is_harness === true && isset($response->result->error->details)) {
@@ -15584,6 +15587,17 @@ class ai_opencode extends ai_harness
         'synthetic' => 'SYNTHETIC_API_KEY'
     ];
 
+    protected ?array $automation_history_state = null;
+
+    /**
+     * Resume read-only timer history from a previously persisted, authorized native snapshot.
+     */
+    public function setOpenCodeAutomationHistoryState(?array $state): static
+    {
+        $this->automation_history_state = $state;
+        return $this;
+    }
+
     /**
      * The native runner owns model retries; a second invocation admits a new prompt.
      */
@@ -15664,6 +15678,9 @@ class ai_opencode extends ai_harness
         }
         if (isset($turn->native_inputs) && $this->stream_response?->result !== null) {
             $this->stream_response->result->native_inputs = $turn->native_inputs;
+        }
+        if (isset($turn->native_automation_history) && $this->stream_response?->result !== null) {
+            $this->stream_response->result->native_automation_history = $turn->native_automation_history;
         }
         if (isset($turn->prompt_id)) {
             $turn->native_turn = [
@@ -16649,7 +16666,10 @@ class ai_opencode extends ai_harness
                     'resume' => $this->cli_resume_latest,
                     'model' => $model,
                     'files' => $this->harnessFilePaths()
-                ],
+                ] +
+                    ($this->automation_history_state === null
+                        ? []
+                        : ['automationHistory' => $this->automation_history_state]),
                 JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES
             )
         ];
@@ -16697,6 +16717,11 @@ class ai_opencode extends ai_harness
         if ($type === 'native.input') {
             $turn->native_inputs[] = $event;
             $this->emitStreamEvent($event, 'native_input');
+            return;
+        }
+        if ($type === 'native.automation_history') {
+            $turn->native_automation_history[] = $event;
+            $this->emitStreamEvent($event, 'native_automation_history');
             return;
         }
         if (
