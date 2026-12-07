@@ -2,9 +2,9 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
-import { mkdir, mkdtemp, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, delimiter, isAbsolute, join, resolve } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Readable } from 'node:stream';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -50,8 +50,9 @@ if (process.argv[2] === '--aihelper-client') {
     process.exit(result.status ?? 1);
 }
 
-let [binary, timeoutSeconds, rawOptions] = process.argv.slice(2);
-let options = JSON.parse(rawOptions);
+let promptRuntime = process.argv[2] === '--aihelper-prompt-runtime';
+let [binary, timeoutSeconds, rawOptions] = process.argv.slice(promptRuntime ? 3 : 2);
+let options = promptRuntime ? {} : JSON.parse(rawOptions);
 let fallbackRuntime = Number(timeoutSeconds) * 1000;
 let password = randomBytes(32).toString('base64url');
 let environment = { ...process.env, PWD: process.cwd(), OPENCODE_PASSWORD: password };
@@ -143,31 +144,32 @@ async function read(path) {
 
 async function startServer() {
     // Keep the lease in the native server process, even if its bridge exits unexpectedly.
-    server = spawn(
-        'flock',
-        [
-            '--nonblock',
-            '--no-fork',
-            '--conflict-exit-code',
-            '75',
-            profileLock,
-            binary,
-            'serve',
-            '--stdio',
-            '--hostname',
-            '127.0.0.1',
-            '--port',
-            '0'
-        ],
-        { env: environment }
-    );
-    server.stderr.pipe(process.stderr);
+    let command = [binary, 'serve', '--stdio', '--hostname', '127.0.0.1', '--port', '0'];
+    if (promptRuntime) {
+        // Check freshness after acquiring the same lease used by ordinary turns.
+        command = [
+            '/bin/sh',
+            '-c',
+            'for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do ' +
+                '[ -e "$entry" ] || [ -L "$entry" ] || continue; ' +
+                'case "$entry" in "$1/.aihelper-server.lock"|"$1/.aihelper-prompt-runtime") ;; *) exit 1;; esac; ' +
+                'done; shift; exec "$@"',
+            'prompt-runtime',
+            dirname(profileLock),
+            ...command
+        ];
+    }
+    server = spawn('flock', ['--nonblock', '--no-fork', '--conflict-exit-code', '75', profileLock, ...command], {
+        env: environment
+    });
+    if (promptRuntime) server.stderr.resume();
+    else server.stderr.pipe(process.stderr);
     let output = createInterface({ input: server.stdout });
     let ready = false;
     let [line] = await Promise.race([
         once(output, 'line', { signal: AbortSignal.timeout(5000) }),
         once(server, 'close').then(([code]) => {
-            if (!ready && code === 75) {
+            if (!promptRuntime && !ready && code === 75) {
                 fail('opencode.profile_busy', 'An aihelper OpenCode server already owns this profile.', {
                     phase: 'startup'
                 });
@@ -189,6 +191,353 @@ async function shutdownServer() {
     child.stdin.end();
     await once(child, 'close').catch(() => {});
     clearTimeout(cleanup);
+}
+
+async function isolatedPromptRuntime() {
+    let profile;
+    let owner;
+    let automations = [];
+    let status = 'failed';
+    let reason = 'configuration';
+    let deadline;
+    let eventLines;
+    let runtimeAbort = new AbortController();
+    let stopRuntime = () => runtimeAbort.abort();
+    process.once('SIGINT', stopRuntime);
+    process.once('SIGTERM', stopRuntime);
+    let report = (state, details = {}) =>
+        emit({ type: 'native.prompt_runtime', state, profile, owner_session_id: owner, automations, ...details });
+    try {
+        let initial = await messages.next();
+        if (initial.done) throw new Error();
+        let approved = JSON.parse(initial.value);
+        void messages.next().then(stopRuntime, stopRuntime);
+        let model = String(approved.model ?? '').match(
+            /^(opencode-go|synthetic|openai-compatible)\/([a-zA-Z0-9_.:/-]+)$/
+        );
+        if (
+            process.platform !== 'linux' ||
+            !model ||
+            typeof approved.apiKey !== 'string' ||
+            !approved.apiKey.trim() ||
+            !Number.isInteger(approved.timeout) ||
+            approved.timeout < 1 ||
+            approved.timeout > 86400 ||
+            !Array.isArray(approved.automations) ||
+            !approved.automations.length ||
+            typeof approved.profile !== 'string' ||
+            !isAbsolute(approved.profile) ||
+            resolve(approved.profile) !== approved.profile ||
+            approved.profile === '/'
+        )
+            throw new Error();
+        let until = Date.now() + approved.timeout * 1000;
+        for (let item of approved.automations) {
+            if (
+                !item ||
+                Object.keys(item).sort().join(',') !== 'at,name,prompt' ||
+                typeof item.name !== 'string' ||
+                !item.name.trim() ||
+                typeof item.prompt !== 'string' ||
+                !item.prompt.trim() ||
+                typeof item.at !== 'string' ||
+                !/(?:Z|[+-]\d{2}:\d{2})$/.test(item.at) ||
+                !Number.isFinite(Date.parse(item.at)) ||
+                Date.parse(item.at) <= Date.now() ||
+                Date.parse(item.at) >= until
+            )
+                throw new Error();
+        }
+        let inferenceEndpoint = approved.inferenceEndpoint;
+        if (model[1] === 'openai-compatible') {
+            let url = new URL(inferenceEndpoint);
+            if (
+                (url.protocol !== 'https:' && !(url.protocol === 'http:' && url.hostname === '127.0.0.1')) ||
+                url.username ||
+                url.password ||
+                url.search ||
+                url.hash
+            )
+                throw new Error();
+        } else if (inferenceEndpoint !== null) throw new Error();
+        // The native Linux server also discovers system-wide OpenCode configuration.
+        let systemConfig = await lstat('/etc/opencode').catch(error => {
+            if (error.code !== 'ENOENT') throw error;
+            return null;
+        });
+        if (systemConfig || (await realpath(dirname(approved.profile))) !== dirname(approved.profile))
+            throw new Error();
+        await mkdir(approved.profile, { mode: 0o700 });
+        profile = approved.profile;
+        let data = join(profile, 'opencode', 'data');
+        let nativeData = join(data, 'opencode');
+        let workdir = join(profile, 'work');
+        for (let path of [
+            nativeData,
+            workdir,
+            join(profile, 'home'),
+            join(profile, 'config'),
+            join(profile, 'cache'),
+            join(profile, 'state')
+        ]) {
+            await mkdir(path, { recursive: true, mode: 0o700 });
+        }
+        await writeFile(join(nativeData, '.aihelper-prompt-runtime'), '2.4.5\n', { flag: 'wx', mode: 0o600 });
+        profileLock = join(nativeData, '.aihelper-server.lock');
+        await writeFile(profileLock, '', { flag: 'wx', mode: 0o600 });
+        let permissions = [{ action: '*', resource: '*', effect: 'deny' }];
+        let selectedModel = { providerID: model[1], id: model[2] };
+        let provider = {
+            settings: { apiKey: '{env:AIHELPER_PROMPT_MODEL_KEY}' },
+            models: { [model[2]]: { capabilities: { tools: false } } }
+        };
+        if (inferenceEndpoint !== null) {
+            provider.package = '@ai-sdk/openai-compatible';
+            provider.name = 'Dedicated inference';
+            provider.settings.baseURL = inferenceEndpoint;
+            provider.models[model[2]].name = model[2];
+            provider.models[model[2]].limit = { context: 32000, output: 4096 };
+        }
+        let config = {
+            automations: true,
+            websearch: false,
+            warming: false,
+            snapshots: false,
+            permissions,
+            agents: {
+                build: {
+                    system: 'Answer the approved prompt using text only. No tools or external actions are available.',
+                    permissions
+                },
+                title: { disabled: true }
+            },
+            compaction: { auto: false },
+            mcp: { servers: {} },
+            instructions: [],
+            skills: [],
+            plugins: ['-opencode.config.compatibility'],
+            providers: { [model[1]]: provider }
+        };
+        environment = {
+            PATH: [dirname(process.execPath), '/usr/local/bin', '/usr/bin', '/bin'].join(delimiter),
+            HOME: join(profile, 'home'),
+            PWD: workdir,
+            XDG_DATA_HOME: data,
+            XDG_CONFIG_HOME: join(profile, 'config'),
+            XDG_CACHE_HOME: join(profile, 'cache'),
+            XDG_STATE_HOME: join(profile, 'state'),
+            OPENCODE_CONFIG_CONTENT: JSON.stringify(config),
+            OPENCODE_DISABLE_CLAUDE_CODE: 'true',
+            OPENCODE_DISABLE_EXTERNAL_SKILLS: 'true',
+            OPENCODE_DISABLE_PROJECT_CONFIG: 'true',
+            OPENCODE_DISABLE_AUTOUPDATE: 'true',
+            OPENCODE_DISABLE_MODELS_FETCH: 'true',
+            OPENCODE_PASSWORD: password,
+            AIHELPER_PROMPT_MODEL_KEY: approved.apiKey
+        };
+        process.chdir(workdir);
+        binary = execFileSync('/bin/sh', ['-c', 'command -v "$1"', 'sh', binary], {
+            env: environment,
+            encoding: 'utf8',
+            timeout: 5000
+        }).trim();
+        let versionData = join(profile, 'version-check');
+        try {
+            if (
+                execFileSync(binary, ['--version'], {
+                    env: { ...environment, XDG_DATA_HOME: versionData },
+                    encoding: 'utf8',
+                    timeout: 5000
+                }).trim() !== 'opencode v2.4.5'
+            )
+                throw new Error();
+        } finally {
+            await rm(versionData, { recursive: true, force: true });
+        }
+        deadline = setTimeout(stopRuntime, Math.max(0, until - Date.now()));
+        reason = 'startup';
+        if (runtimeAbort.signal.aborted) throw new Error();
+        await startServer();
+        let info = await read('/api/info');
+        let location = await read('/api/location');
+        if (info?.version !== '2.4.5' || location?.directory !== workdir) throw new Error();
+        let entries = await read(`/api/config?${new URLSearchParams({ 'location[directory]': workdir })}`);
+        let documents = entries?.filter(entry => entry.type === 'document') ?? [];
+        if (
+            documents.length !== 1 ||
+            documents[0].path ||
+            documents[0].info?.automations !== true ||
+            documents[0].info?.websearch !== false ||
+            Object.keys(documents[0].info?.mcp?.servers ?? {}).length ||
+            JSON.stringify(documents[0].info?.permissions) !== JSON.stringify(permissions) ||
+            JSON.stringify(documents[0].info?.agents?.build?.permissions) !== JSON.stringify(permissions) ||
+            documents[0].info?.providers?.[model[1]]?.models?.[model[2]]?.capabilities?.tools !== false
+        )
+            throw new Error();
+        let locationQuery = new URLSearchParams({ 'location[directory]': workdir });
+        let configured = false;
+        for (let delay of [0, 150, 300, 600, 1200]) {
+            if (delay) await sleep(delay, undefined, { signal: runtimeAbort.signal });
+            let [models, mcp, plugins] = await Promise.all([
+                read(`/api/model?${locationQuery}`),
+                read(`/api/mcp?${locationQuery}`),
+                read(`/api/plugin?${locationQuery}`)
+            ]);
+            if (
+                !Array.isArray(mcp?.data) ||
+                mcp.data.length ||
+                !Array.isArray(plugins?.data) ||
+                plugins.data.some(item => item.source?.type !== 'builtin')
+            )
+                throw new Error();
+            let effectiveModel = models?.data?.find(
+                item => item.providerID === selectedModel.providerID && item.id === selectedModel.id
+            );
+            if (
+                effectiveModel?.capabilities?.tools === false &&
+                ['opencode.config.policy', 'opencode.config.websearch'].every(id =>
+                    plugins.data.some(plugin => plugin.id === id && plugin.state.status === 'active')
+                )
+            ) {
+                configured = true;
+                break;
+            }
+        }
+        if (!configured) throw new Error();
+        async function createSession() {
+            if (runtimeAbort.signal.aborted) throw new Error();
+            let result = await request('/api/session', 'POST', {
+                id: `ses_${randomBytes(13).toString('hex')}`,
+                location: { directory: workdir },
+                agent: 'build',
+                model: selectedModel,
+                permissions
+            });
+            if (!result.ok) throw new Error();
+            let data = (await result.json()).data;
+            if (
+                typeof data?.id !== 'string' ||
+                data.location?.directory !== workdir ||
+                JSON.stringify(data.permissions) !== JSON.stringify(permissions)
+            )
+                throw new Error();
+            return data.id;
+        }
+        owner = await createSession();
+        for (let item of approved.automations) {
+            if (runtimeAbort.signal.aborted) throw new Error();
+            automations.push({ target_session_id: await createSession(), name: item.name });
+        }
+        let eventResponse = await request('/api/event', 'GET', undefined, runtimeAbort.signal);
+        if (!eventResponse.ok || !eventResponse.body) throw new Error();
+        let eventBody = Readable.fromWeb(eventResponse.body);
+        eventBody.on('error', () => {});
+        eventLines = createInterface({ input: eventBody });
+        eventLines.on('error', () => {});
+        let lines = eventLines[Symbol.asyncIterator]();
+        let connection;
+        do {
+            connection = await lines.next();
+        } while (!connection.done && !connection.value.startsWith('data:'));
+        if (connection.done || JSON.parse(connection.value.slice(5)).type !== 'server.connected') throw new Error();
+        reason = 'provisioning';
+        report('prepared');
+        for (let [index, item] of approved.automations.entries()) {
+            if (runtimeAbort.signal.aborted || Date.parse(item.at) <= Date.now()) throw new Error();
+            let target = automations[index];
+            let outcome = await request('/api/experimental/automation', 'POST', {
+                sessionID: owner,
+                name: item.name,
+                trigger: { type: 'at', at: item.at },
+                action: { type: 'prompt', prompt: item.prompt, to: { session: target.target_session_id } }
+            });
+            if (!outcome.ok) throw new Error();
+            let record = (await outcome.json()).data;
+            if (
+                typeof record?.id !== 'string' ||
+                record.sessionID !== owner ||
+                record.directory !== workdir ||
+                record.action?.type !== 'prompt' ||
+                record.action?.prompt !== item.prompt ||
+                record.action?.to?.session !== target.target_session_id ||
+                record.trigger?.type !== 'at' ||
+                Date.parse(record.trigger.at) !== Date.parse(item.at)
+            )
+                throw new Error();
+            target.automation_id = record.id;
+            report('scheduled');
+        }
+        reason = 'completion_unverified';
+        for await (let line of lines) {
+            if (!line.startsWith('data:')) continue;
+            let event = JSON.parse(line.slice(5));
+            if (
+                event.type === 'permission.asked' ||
+                event.type === 'form.created' ||
+                event.type.startsWith('session.tool.')
+            ) {
+                reason = 'unexpected_tool_context';
+                throw new Error();
+            }
+            if (
+                !['session.execution.succeeded', 'session.execution.failed', 'session.execution.interrupted'].includes(
+                    event.type
+                )
+            )
+                continue;
+            let target = automations.find(item => item.target_session_id === event.data?.sessionID);
+            if (!target || target.outcome) throw new Error();
+            let history = await read(
+                `/api/session/${encodeURIComponent(target.target_session_id)}/message?order=asc&limit=200`
+            );
+            let records = history?.data ?? [];
+            let user = records.filter(item => item.type === 'user');
+            let idle = records.filter(item => item.type === 'idle');
+            let assistant = records.filter(item => item.type === 'assistant');
+            let outcome = event.type.slice('session.execution.'.length);
+            let record = (await read(`/api/experimental/automation/${encodeURIComponent(target.automation_id)}`))?.data;
+            if (
+                user.length !== 1 ||
+                records[0]?.id !== user[0].id ||
+                user[0].metadata?.automation?.id !== target.automation_id ||
+                user[0].metadata?.automation?.run !== 1 ||
+                record?.status !== 'done' ||
+                record?.runCount !== 1 ||
+                idle.length !== 1 ||
+                idle[0].outcome !== outcome ||
+                records.length >= 200 ||
+                records.at(-1)?.id !== idle[0].id ||
+                (outcome === 'succeeded' &&
+                    (assistant.at(-1)?.finish !== 'stop' || !assistant.at(-1)?.time?.completed)) ||
+                records.some(
+                    item =>
+                        !['user', 'assistant', 'idle'].includes(item.type) ||
+                        item.content?.some(part => part.type === 'tool')
+                )
+            )
+                throw new Error();
+            target.outcome = outcome;
+            target.input_id = user[0].id;
+            target.completion_id = idle[0].id;
+            report('settled');
+            if (automations.every(item => item.outcome)) {
+                status = automations.every(item => item.outcome === 'succeeded') ? 'completed' : 'failed';
+                reason = status === 'completed' ? null : 'native_outcome';
+                break;
+            }
+        }
+    } catch {
+        if (runtimeAbort.signal.aborted) reason = 'interrupted';
+    } finally {
+        clearTimeout(deadline);
+        eventLines?.close();
+        stopRuntime();
+        input.close();
+        process.stdin.destroy();
+        await shutdownServer();
+        report('finished', { status, reason });
+    }
+    return status === 'completed' ? 0 : 1;
 }
 
 async function prepareWebSearch() {
@@ -1000,6 +1349,12 @@ async function reconcile() {
     return verified && !other && [...ownedInputs].every(id => deliveredInputs.has(id));
 }
 
+if (promptRuntime) {
+    let exitCode = await isolatedPromptRuntime();
+    await new Promise(resolve => process.stdout.write('', resolve));
+    process.exit(exitCode);
+}
+
 process.once('SIGINT', () => void stop());
 process.once('SIGTERM', () => void stop());
 
@@ -1031,6 +1386,16 @@ try {
     if (!isAbsolute(profile)) throw new Error('Invalid OpenCode data directory.');
     await mkdir(profile, { recursive: true, mode: 0o700 });
     profileDataDirectory = await realpath(profile);
+    let dedicated = await lstat(join(profile, '.aihelper-prompt-runtime')).catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+        return null;
+    });
+    if (dedicated) {
+        fail('opencode.prompt_runtime_profile', 'A dedicated prompt-only profile cannot run an ordinary turn.', {
+            phase: 'startup'
+        });
+        throw new Error();
+    }
     profileLock = join(profile, '.aihelper-server.lock');
     await writeFile(profileLock, '', { flag: 'a', mode: 0o600 });
     clientDirectory = await mkdtemp(join(tmpdir(), 'aihelper-opencode-'));

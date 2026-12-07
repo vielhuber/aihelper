@@ -2148,6 +2148,69 @@ abstract class aihelper
     }
 
     /**
+     * Own a fresh, local, tool-free profile until its explicitly approved one-shot prompt automations settle.
+     *
+     * @param array<int, array{name: string, prompt: string, at: string}> $automations
+     */
+    public static function runOpenCodePromptAutomations(
+        string $cli_session_home,
+        string $model,
+        #[\SensitiveParameter] string $api_key,
+        array $automations,
+        int $timeout,
+        ?string $inference_endpoint = null,
+        ?callable $on_event = null
+    ): array {
+        if (PHP_OS_FAMILY !== 'Linux') {
+            throw new \RuntimeException('Independent OpenCode prompt runtimes are only supported on Linux.');
+        }
+        $payload =
+            json_encode(
+                [
+                    'profile' => $cli_session_home,
+                    'model' => $model,
+                    'apiKey' => $api_key,
+                    'automations' => $automations,
+                    'timeout' => $timeout,
+                    'inferenceEndpoint' => $inference_endpoint
+                ],
+                JSON_THROW_ON_ERROR
+            ) . "\n";
+        $process = proc_open(
+            ['node', __DIR__ . '/harness/opencode.mjs', '--aihelper-prompt-runtime', 'opencode'],
+            [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['file', '/dev/null', 'a']],
+            $pipes,
+            env_vars: ['PATH' => '/usr/local/bin:/usr/bin:/bin']
+        );
+        if (!is_resource($process)) {
+            throw new \RuntimeException('Could not start the dedicated OpenCode prompt runtime.');
+        }
+        $result = null;
+        try {
+            if (fwrite($pipes[0], $payload) !== strlen($payload)) {
+                throw new \RuntimeException('Could not configure the dedicated OpenCode prompt runtime.');
+            }
+            while (($line = fgets($pipes[1])) !== false) {
+                $event = json_decode($line, associative: true, flags: JSON_THROW_ON_ERROR);
+                if (($event['type'] ?? null) === 'native.prompt_runtime' && ($event['state'] ?? null) === 'finished') {
+                    $result = $event;
+                }
+                if ($on_event !== null) {
+                    $on_event($event);
+                }
+            }
+        } finally {
+            fclose($pipes[0]);
+            fclose($pipes[1]);
+            $exit = proc_close($process);
+        }
+        if ($result === null || ($exit !== 0 && $result['status'] === 'completed')) {
+            throw new \RuntimeException('The dedicated OpenCode prompt runtime ended without a verified result.');
+        }
+        return $result;
+    }
+
+    /**
      * Normalize stored v2 messages for both usage reporting and request history.
      */
     protected static function openCodeMessageTable(bool $v2): string
