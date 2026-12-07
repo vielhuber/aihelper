@@ -1790,7 +1790,7 @@ abstract class aihelper
      * Read completed, exclusively automatic replies from one isolated native session without starting OpenCode.
      */
     public static function getOpenCodeAutomationTurns(
-        string $cli_session_home,
+        ?string $cli_session_home,
         string $session_id,
         int $after_sequence = 0,
         ?string $cli_workdir = null,
@@ -1798,9 +1798,15 @@ abstract class aihelper
         ?string $cli_ssh_user = null,
         ?int $cli_ssh_port = null,
         ?string $cli_ssh_key = null,
-        ?string $cli_ssh_known_hosts = null
+        ?string $cli_ssh_known_hosts = null,
+        ?string $profile_data_directory = null
     ): ?array {
-        if (trim($cli_session_home) === '' || trim($session_id) === '' || $after_sequence < 0) {
+        if (
+            ($cli_session_home === null && $profile_data_directory === null) ||
+            ($cli_session_home !== null && trim($cli_session_home) === '') ||
+            trim($session_id) === '' ||
+            $after_sequence < 0
+        ) {
             throw new \InvalidArgumentException('An explicit session profile and a non-negative cursor are required.');
         }
         if (
@@ -1809,10 +1815,25 @@ abstract class aihelper
         ) {
             throw new \InvalidArgumentException('Remote history requires an explicit SSH host.');
         }
-        $database = rtrim($cli_session_home, characters: '/') . '/opencode/data/opencode/opencode.db';
+        $profileDataDirectory =
+            $cli_session_home === null ? null : rtrim($cli_session_home, characters: '/') . '/opencode/data/opencode';
+        if ($profile_data_directory !== null) {
+            if (
+                !str_starts_with($profile_data_directory, '/') ||
+                basename($profile_data_directory) !== 'opencode' ||
+                ($profileDataDirectory !== null && $profile_data_directory !== $profileDataDirectory) ||
+                !str_starts_with((string) $cli_workdir, '/') ||
+                $cli_workdir !== (rtrim($cli_workdir, characters: '/') ?: '/')
+            ) {
+                return null;
+            }
+            $profileDataDirectory = $profile_data_directory;
+        }
+        $database = $profileDataDirectory . '/opencode.db';
         if ($cli_ssh_host !== null) {
             if (
-                !str_starts_with($cli_session_home, '/') ||
+                !str_starts_with($profileDataDirectory, '/') ||
+                ($cli_session_home !== null && rtrim($cli_session_home, characters: '/') === '') ||
                 !str_starts_with((string) $cli_workdir, '/') ||
                 trim($cli_ssh_host) === '' ||
                 ($cli_ssh_port !== null && ($cli_ssh_port < 1 || $cli_ssh_port > 65_535))
@@ -1823,15 +1844,30 @@ abstract class aihelper
             }
         }
         if ($cli_ssh_host === null) {
-            $database = self::getOpenCodeDatabasePath($cli_session_home);
-            if ($database === null) {
+            if ($profile_data_directory === null) {
+                $database = self::getOpenCodeDatabasePath($cli_session_home);
+                if ($database === null) {
+                    return null;
+                }
+            }
+            if (
+                $profile_data_directory !== null &&
+                (!is_dir($profileDataDirectory) ||
+                    realpath($profileDataDirectory) !== $profileDataDirectory ||
+                    !is_file($database) ||
+                    realpath($database) !== $database)
+            ) {
                 return null;
             }
             if ($cli_workdir !== null) {
-                $cli_workdir = realpath($cli_workdir);
-                if ($cli_workdir === false) {
+                $canonicalWorkdir = realpath($cli_workdir);
+                if (
+                    $canonicalWorkdir === false ||
+                    ($profile_data_directory !== null && $canonicalWorkdir !== $cli_workdir)
+                ) {
                     return null;
                 }
+                $cli_workdir = $canonicalWorkdir;
             }
         }
         try {
@@ -1886,14 +1922,14 @@ abstract class aihelper
                 $command[] = '--';
                 $command[] = $cli_ssh_user !== null ? $cli_ssh_user . '@' . $cli_ssh_host : $cli_ssh_host;
                 $command[] =
-                    'profile=' .
-                    escapeshellarg(rtrim($cli_session_home, characters: '/')) .
+                    'data_directory=' .
+                    escapeshellarg($profileDataDirectory) .
                     '; database=' .
                     escapeshellarg($database) .
                     '; directory=' .
                     escapeshellarg(rtrim($cli_workdir, characters: '/') ?: '/') .
-                    '; [ -d "$profile" ] && [ -f "$database" ] && [ -d "$directory" ]' .
-                    ' && [ "$(realpath -- "$profile")" = "$profile" ]' .
+                    '; [ -d "$data_directory" ] && [ -f "$database" ] && [ -d "$directory" ]' .
+                    ' && [ "$(realpath -- "$data_directory")" = "$data_directory" ]' .
                     ' && [ "$(realpath -- "$database")" = "$database" ]' .
                     ' && [ "$(realpath -- "$directory")" = "$directory" ]' .
                     ' && exec sqlite3 -batch -bail -readonly -init /dev/null -json "$database" ' .

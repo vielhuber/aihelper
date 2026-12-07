@@ -318,7 +318,24 @@ $history = aihelper::getOpenCodeAutomationTurns(
 );
 ```
 
-the trusted consumer supplies its currently authorized SSH route and exact profile/directory, not values selected by the model. retain the native `prepared` location and confirm that `profile_data_directory` matches the selected `cli_session_home/opencode/data/opencode` on that host. remote paths must be absolute and canonical; the remote host must supply `sqlite3` with JSON support and `realpath`. the separate read-only query uses strict host-key verification (the optional known-hosts file must already contain the independently verified key, otherwise OpenSSH's trusted default files are used), no multiplexed turn socket, reverse/agent forwarding, remote MCP context, database copy or inference. authentication failure, symlink/profile/location mismatch, unsupported schema or unverified cursor returns `null`. key cursor state by authorized host, canonical profile, native location, session and input identity. only query explicitly authorized sessions and their observed automation targets; a shared directory or native session alone cannot grant access.
+when the remote harness uses its native default XDG/HOME storage instead of a configured `cli_session_home`, pass `null` for the now-nullable `cli_session_home` and the exact canonical `profile_data_directory` observed in its authorized `native_context` event:
+
+```php
+$history = aihelper::getOpenCodeAutomationTurns(
+    cli_session_home: null,
+    session_id: $nativeSessionId,
+    after_sequence: $savedCursor,
+    cli_workdir: $nativeDirectory,
+    cli_ssh_host: $host,
+    cli_ssh_user: $user,
+    cli_ssh_port: $port,
+    cli_ssh_key: $privateKeyFile,
+    cli_ssh_known_hosts: $verifiedKnownHostsFile,
+    profile_data_directory: $nativeProfileDataDirectory
+);
+```
+
+the trailing optional `?string $profile_data_directory = null` parameter also supports local reads with an explicit canonical native working directory. it identifies the native `opencode` directory containing `opencode.db`, not a database filename or a guessed HOME/XDG path. if both profile arguments are set, the derived profile data directory must match exactly. the trusted consumer supplies its currently authorized SSH route and exact observed profile/directory, not values selected by the model. retain the native `prepared` location and confirm the data directory against the authorized profile when one is configured. remote paths must be absolute and canonical; the remote host must supply `sqlite3` with JSON support and `realpath`. the separate read-only query uses strict host-key verification (the optional known-hosts file must already contain the independently verified key, otherwise OpenSSH's trusted default files are used), no multiplexed turn socket, reverse/agent forwarding, remote MCP context, database copy or inference. authentication failure, symlink/profile/location mismatch, unsupported schema or unverified cursor returns `null`. key cursor state by authorized host, canonical native data directory, native location, session and input identity. only query explicitly authorized sessions and their observed automation targets; a shared directory or native session alone cannot grant access.
 
 `automation_targets` lists actual OpenCode prompt automations created by the queried session whose stored native destination (`action.to.session`) is another existing session in the automation's project. entries contain `automation_id`, `target_session_id`, native `status` and `run_count` (admission state, not reply completion); `null` means the registry cannot be read and `[]` means no matching targets. this includes paused and completed automations so their recorded replies remain discoverable. a client can subscribe to the exact target session using the same history API and a separate cursor, and associate replies using the recorded automation IDs, not the prompt text or the target's parent relation. retain observed associations if a timer is later deleted; its missing current definition cannot establish new ownership. targets with multiple automation owners must not be presented as exclusive replies of one owner unless all input identities establish that ownership. no timers, sessions or permissions are created or changed by this reader; a separate native destination is not a separate security context. do not authorize autonomous MCP requests from a target mapping alone: the current native execution and permitted client tool context must be established, otherwise the client must deny the call.
 
