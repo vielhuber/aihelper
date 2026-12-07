@@ -2,7 +2,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
-import { mkdir, mkdtemp, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, isAbsolute, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -66,6 +66,7 @@ let session;
 let promptID = `msg_${randomBytes(13).toString('hex')}`;
 let path;
 let directory;
+let profileDataDirectory;
 let stopTask;
 let promotedAt;
 let stopping = false;
@@ -244,6 +245,8 @@ function context(state, event) {
         harness: 'opencode',
         state,
         session_id: session,
+        directory,
+        profile_data_directory: profileDataDirectory,
         prompt_id: promptID,
         native_event_id: event?.id,
         native_sequence: event?.durable?.seq,
@@ -1027,6 +1030,7 @@ try {
     }).trim();
     if (!isAbsolute(profile)) throw new Error('Invalid OpenCode data directory.');
     await mkdir(profile, { recursive: true, mode: 0o700 });
+    profileDataDirectory = await realpath(profile);
     profileLock = join(profile, '.aihelper-server.lock');
     await writeFile(profileLock, '', { flag: 'a', mode: 0o600 });
     clientDirectory = await mkdtemp(join(tmpdir(), 'aihelper-opencode-'));

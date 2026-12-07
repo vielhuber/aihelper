@@ -1792,106 +1792,154 @@ abstract class aihelper
     public static function getOpenCodeAutomationTurns(
         string $cli_session_home,
         string $session_id,
-        int $after_sequence = 0
+        int $after_sequence = 0,
+        ?string $cli_workdir = null,
+        ?string $cli_ssh_host = null,
+        ?string $cli_ssh_user = null,
+        ?int $cli_ssh_port = null,
+        ?string $cli_ssh_key = null,
+        ?string $cli_ssh_known_hosts = null
     ): ?array {
         if (trim($cli_session_home) === '' || trim($session_id) === '' || $after_sequence < 0) {
             throw new \InvalidArgumentException('An explicit session profile and a non-negative cursor are required.');
         }
-        $database = self::getOpenCodeDatabasePath($cli_session_home);
-        if ($database === null) {
-            return null;
+        if (
+            $cli_ssh_host === null &&
+            ($cli_ssh_user !== null || $cli_ssh_port !== null || $cli_ssh_key !== null || $cli_ssh_known_hosts !== null)
+        ) {
+            throw new \InvalidArgumentException('Remote history requires an explicit SSH host.');
         }
-        try {
-            $connection = new \PDO(
-                'sqlite:file:' . str_replace('%2F', replace: '/', subject: rawurlencode($database)) . '?mode=ro',
-                options: [\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION]
-            );
-            $connection->beginTransaction();
-            $session = $connection->prepare('SELECT parent_id FROM session_v2 WHERE id = :session');
-            $session->execute(['session' => $session_id]);
-            $session = $session->fetch(\PDO::FETCH_ASSOC);
-            if ($session === false) {
+        $database = rtrim($cli_session_home, characters: '/') . '/opencode/data/opencode/opencode.db';
+        if ($cli_ssh_host !== null) {
+            if (
+                !str_starts_with($cli_session_home, '/') ||
+                !str_starts_with((string) $cli_workdir, '/') ||
+                trim($cli_ssh_host) === '' ||
+                ($cli_ssh_port !== null && ($cli_ssh_port < 1 || $cli_ssh_port > 65_535))
+            ) {
+                throw new \InvalidArgumentException(
+                    'Remote history requires an explicit absolute profile and native working directory.'
+                );
+            }
+        }
+        if ($cli_ssh_host === null) {
+            $database = self::getOpenCodeDatabasePath($cli_session_home);
+            if ($database === null) {
                 return null;
             }
-            $children = $connection->prepare('SELECT id FROM session_v2 WHERE parent_id = :session ORDER BY id');
-            $children->execute(['session' => $session_id]);
-            $childSessions = $children->fetchAll(\PDO::FETCH_COLUMN);
-            try {
-                $targets = $connection->prepare(
-                    <<<'SQL'
-                    SELECT automation.id AS automation_id, target.id AS target_session_id, automation.status,
-                        automation.run_count
-                    FROM automation
-                    JOIN session_v2 AS target ON target.id = json_extract(automation.action, '$.to.session')
-                        AND target.project_id = automation.project_id
-                    WHERE automation.session_id = :session AND target.id <> automation.session_id
-                        AND json_extract(automation.action, '$.type') = 'prompt'
-                    ORDER BY automation.time_created, automation.id
-                    SQL
-                );
-                $targets->execute(['session' => $session_id]);
-                $automationTargets = $targets->fetchAll(\PDO::FETCH_ASSOC);
-            } catch (\PDOException) {
-                // Older native schemas can expose message history without an automation registry.
-                $automationTargets = null;
-            }
-            if ($after_sequence !== 0) {
-                $boundary = $connection->prepare(
-                    <<<'SQL'
-                    SELECT 1 FROM session_message AS boundary WHERE session_id = :session AND seq = :sequence
-                    AND ((type = 'idle' AND json_extract(data, '$.outcome') IN ('succeeded', 'failed', 'interrupted'))
-                        OR (type = 'assistant' AND json_extract(data, '$.finish') = 'stop'
-                            AND json_extract(data, '$.time.completed') > 0
-                            AND EXISTS (
-                                SELECT 1 FROM session_message AS following
-                                WHERE following.session_id = boundary.session_id AND following.type = 'user'
-                                    AND following.seq = (
-                                        SELECT MIN(seq) FROM session_message
-                                        WHERE session_id = boundary.session_id AND seq > boundary.seq
-                                            AND type IN ('user', 'synthetic', 'shell', 'assistant', 'idle')
-                                    )
-                                    AND following.time_created > json_extract(boundary.data, '$.time.completed')
-                            )))
-                    SQL
-                );
-                $boundary->execute(['session' => $session_id, 'sequence' => $after_sequence]);
-                if ($boundary->fetchColumn() === false) {
+            if ($cli_workdir !== null) {
+                $cli_workdir = realpath($cli_workdir);
+                if ($cli_workdir === false) {
                     return null;
                 }
             }
-            $messages = $connection->prepare(
-                <<<'SQL'
-                SELECT id, seq, type, time_created,
-                    json_extract(data, '$.metadata.automation.id') AS automation_id,
-                    json_extract(data, '$.metadata.automation.name') AS automation_name,
-                    json_extract(data, '$.metadata.automation.run') AS automation_run,
-                    json_extract(data, '$.metadata.automation.dueAt') AS due_at,
-                    CASE WHEN type = 'user' AND json_type(data, '$.metadata.automation.id') = 'text'
-                        THEN json_extract(data, '$.text') END AS prompt,
-                    json_extract(data, '$.finish') AS finish,
-                    json_extract(data, '$.time.completed') AS completed_at,
-                    json_extract(data, '$.outcome') AS outcome,
-                    json_extract(data, '$.error.type') AS error_type,
-                    json_extract(data, '$.error.message') AS error_message
-                FROM session_message WHERE session_id = :session AND seq > :sequence ORDER BY seq
-                SQL
-            );
-            $messages->execute(['session' => $session_id, 'sequence' => $after_sequence]);
-            $parts = $connection->prepare(
-                <<<'SQL'
-                SELECT json_extract(part.data, '$.text') FROM session_part AS part
-                JOIN session_message AS message ON message.id = part.message_id AND message.session_id = part.session_id
-                WHERE message.session_id = :session AND message.seq BETWEEN :start AND :end
-                    AND message.type = 'assistant' AND part.type = 'text'
-                ORDER BY message.seq, part.ordinal
-                SQL
-            );
+        }
+        try {
+            $query = self::openCodeHistoryQuery($session_id, $after_sequence, $cli_workdir, registry: true);
+            if ($cli_ssh_host !== null) {
+                $command = [
+                    'ssh',
+                    '-T',
+                    '-o',
+                    'BatchMode=yes',
+                    '-o',
+                    'StrictHostKeyChecking=yes',
+                    '-o',
+                    'ControlMaster=no',
+                    '-o',
+                    'ControlPath=none',
+                    '-o',
+                    'ClearAllForwardings=yes',
+                    '-o',
+                    'ForwardAgent=no',
+                    '-o',
+                    'ForwardX11=no',
+                    '-o',
+                    'PermitLocalCommand=no',
+                    '-o',
+                    'ConnectTimeout=10',
+                    '-o',
+                    'UpdateHostKeys=no',
+                    '-o',
+                    'VerifyHostKeyDNS=no',
+                    '-o',
+                    'ServerAliveInterval=5',
+                    '-o',
+                    'ServerAliveCountMax=2'
+                ];
+                if ($cli_ssh_known_hosts !== null) {
+                    $command[] = '-o';
+                    $command[] = 'UserKnownHostsFile=' . $cli_ssh_known_hosts;
+                    $command[] = '-o';
+                    $command[] = 'GlobalKnownHostsFile=/dev/null';
+                }
+                if ($cli_ssh_key !== null) {
+                    $command[] = '-o';
+                    $command[] = 'IdentitiesOnly=yes';
+                    $command[] = '-i';
+                    $command[] = $cli_ssh_key;
+                }
+                if ($cli_ssh_port !== null) {
+                    $command[] = '-p';
+                    $command[] = (string) $cli_ssh_port;
+                }
+                $command[] = '--';
+                $command[] = $cli_ssh_user !== null ? $cli_ssh_user . '@' . $cli_ssh_host : $cli_ssh_host;
+                $command[] =
+                    'profile=' .
+                    escapeshellarg(rtrim($cli_session_home, characters: '/')) .
+                    '; database=' .
+                    escapeshellarg($database) .
+                    '; directory=' .
+                    escapeshellarg(rtrim($cli_workdir, characters: '/') ?: '/') .
+                    '; [ -d "$profile" ] && [ -f "$database" ] && [ -d "$directory" ]' .
+                    ' && [ "$(realpath -- "$profile")" = "$profile" ]' .
+                    ' && [ "$(realpath -- "$database")" = "$database" ]' .
+                    ' && [ "$(realpath -- "$directory")" = "$directory" ]' .
+                    ' && exec sqlite3 -batch -bail -readonly -init /dev/null -json "$database" ' .
+                    escapeshellarg($query);
+                $output = [];
+                $status = 1;
+                exec(implode(' ', array_map('escapeshellarg', $command)) . ' 2>/dev/null', $output, $status);
+                if ($status !== 0) {
+                    return null;
+                }
+                $snapshot =
+                    json_decode(implode(PHP_EOL, $output), associative: true, flags: JSON_THROW_ON_ERROR)[0] ?? null;
+            }
+            if ($cli_ssh_host === null) {
+                $connection = new \PDO(
+                    'sqlite:file:' . str_replace('%2F', replace: '/', subject: rawurlencode($database)) . '?mode=ro',
+                    options: [\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION]
+                );
+                $connection->beginTransaction();
+                try {
+                    $snapshot = $connection->query($query)->fetch(\PDO::FETCH_ASSOC);
+                } catch (\PDOException) {
+                    // Older native schemas can expose message history without an automation registry.
+                    $snapshot = $connection
+                        ->query(self::openCodeHistoryQuery($session_id, $after_sequence, $cli_workdir, registry: false))
+                        ->fetch(\PDO::FETCH_ASSOC);
+                }
+                $connection->commit();
+            }
+            if (!is_array($snapshot) || (int) ($snapshot['boundary_valid'] ?? 0) !== 1) {
+                return null;
+            }
+            $session = ['parent_id' => $snapshot['parent_id']];
+            $childSessions = json_decode($snapshot['child_sessions'], associative: true, flags: JSON_THROW_ON_ERROR);
+            $automationTargets =
+                $snapshot['automation_targets'] === null
+                    ? null
+                    : json_decode($snapshot['automation_targets'], associative: true, flags: JSON_THROW_ON_ERROR);
+            $messages = json_decode($snapshot['messages'], associative: true, flags: JSON_THROW_ON_ERROR);
             $cursor = $after_sequence;
             $turns = [];
             $inputs = [];
             $assistantMessages = [];
             $exclusive = true;
             $lastAssistant = null;
+            $responseParts = [];
             $settle = static function (array $boundary, ?string $outcome) use (
                 &$cursor,
                 &$turns,
@@ -1899,20 +1947,13 @@ abstract class aihelper
                 &$assistantMessages,
                 &$exclusive,
                 &$lastAssistant,
-                $parts,
+                &$responseParts,
                 $session_id,
                 $session
             ): void {
                 $cursor = (int) $boundary['seq'];
                 if ($exclusive && $inputs !== []) {
-                    $parts->execute(['session' => $session_id, 'start' => $inputs[0]['sequence'], 'end' => $cursor]);
-                    $response = implode(
-                        PHP_EOL . PHP_EOL,
-                        array_filter(
-                            $parts->fetchAll(\PDO::FETCH_COLUMN),
-                            static fn(mixed $text): bool => is_string($text) && $text !== ''
-                        )
-                    );
+                    $response = implode(PHP_EOL . PHP_EOL, $responseParts);
                     $turns[] = [
                         'type' => 'native.automation_turn',
                         'harness' => 'opencode',
@@ -1940,14 +1981,11 @@ abstract class aihelper
                 }
                 $inputs = [];
                 $assistantMessages = [];
+                $responseParts = [];
                 $exclusive = true;
                 $lastAssistant = null;
             };
-            while (true) {
-                $message = $messages->fetch(\PDO::FETCH_ASSOC);
-                if ($message === false) {
-                    break;
-                }
+            foreach ($messages as $message) {
                 if ($message['type'] === 'user') {
                     // A later input can follow a completed reply before the execution itself becomes idle.
                     if (
@@ -1983,6 +2021,11 @@ abstract class aihelper
                         $exclusive = false;
                     }
                     $assistantMessages[] = $message['id'];
+                    foreach ($message['response_parts'] as $text) {
+                        if (is_string($text) && $text !== '') {
+                            $responseParts[] = $text;
+                        }
+                    }
                     $lastAssistant = $message;
                 }
                 if (
@@ -1992,7 +2035,6 @@ abstract class aihelper
                     $settle($message, $message['outcome']);
                 }
             }
-            $connection->commit();
             return [
                 'session_id' => $session_id,
                 'parent_session_id' => $session['parent_id'],
@@ -2001,9 +2043,108 @@ abstract class aihelper
                 'cursor' => $cursor,
                 'turns' => $turns
             ];
-        } catch (\PDOException) {
+        } catch (\PDOException | \JsonException) {
             return null;
         }
+    }
+
+    /**
+     * Read an atomic, session-scoped native history snapshot on either host.
+     */
+    private static function openCodeHistoryQuery(
+        string $sessionId,
+        int $sequence,
+        ?string $directory,
+        bool $registry
+    ): string {
+        $session = "CAST(X'" . bin2hex($sessionId) . "' AS TEXT)";
+        $location =
+            $directory === null
+                ? ''
+                : " AND directory = CAST(X'" . bin2hex(rtrim($directory, characters: '/') ?: '/') . "' AS TEXT)";
+        $childLocation = $directory === null ? '' : ' AND child.directory = selected.directory';
+        $targetLocation =
+            $directory === null
+                ? ''
+                : ' AND target.directory = selected.directory AND automation.directory = selected.directory';
+        $targets = !$registry
+            ? 'NULL'
+            : <<<SQL
+            (SELECT json_group_array(json_object(
+                'automation_id', automation_id, 'target_session_id', target_session_id,
+                'status', status, 'run_count', run_count
+            )) FROM (
+                SELECT automation.id AS automation_id, target.id AS target_session_id,
+                    automation.status, automation.run_count
+                FROM automation
+                JOIN session_v2 AS target ON target.id = json_extract(automation.action, '$.to.session')
+                    AND target.project_id = automation.project_id
+                WHERE automation.session_id = selected.id AND automation.project_id = selected.project_id
+                    AND target.id <> automation.session_id
+                    AND json_extract(automation.action, '$.type') = 'prompt'{$targetLocation}
+                ORDER BY automation.time_created, automation.id
+            ))
+            SQL;
+        return <<<SQL
+        WITH selected AS (
+            SELECT id, parent_id, project_id, directory FROM session_v2 WHERE id = {$session}{$location}
+        )
+        SELECT parent_id,
+            (SELECT json_group_array(id) FROM (
+                SELECT child.id FROM session_v2 AS child
+                WHERE child.parent_id = selected.id AND child.project_id = selected.project_id{$childLocation}
+                ORDER BY child.id
+            )) AS child_sessions,
+            {$targets} AS automation_targets,
+            ({$sequence} = 0 OR EXISTS (
+                SELECT 1 FROM session_message AS boundary WHERE boundary.session_id = selected.id
+                    AND boundary.seq = {$sequence}
+                    AND ((type = 'idle' AND json_extract(data, '$.outcome') IN ('succeeded', 'failed', 'interrupted'))
+                        OR (type = 'assistant' AND json_extract(data, '$.finish') = 'stop'
+                            AND json_extract(data, '$.time.completed') > 0
+                            AND EXISTS (
+                                SELECT 1 FROM session_message AS following
+                                WHERE following.session_id = boundary.session_id AND following.type = 'user'
+                                    AND following.seq = (
+                                        SELECT MIN(seq) FROM session_message
+                                        WHERE session_id = boundary.session_id AND seq > boundary.seq
+                                            AND type IN ('user', 'synthetic', 'shell', 'assistant', 'idle')
+                                    )
+                                    AND following.time_created > json_extract(boundary.data, '$.time.completed')
+                            )))
+            )) AS boundary_valid,
+            (SELECT json_group_array(json_object(
+                'id', id, 'seq', seq, 'type', type, 'time_created', time_created,
+                'automation_id', automation_id, 'automation_name', automation_name,
+                'automation_run', automation_run, 'due_at', due_at, 'prompt', prompt,
+                'finish', finish, 'completed_at', completed_at, 'outcome', outcome,
+                'error_type', error_type, 'error_message', error_message,
+                'response_parts', json(response_parts)
+            )) FROM (
+                SELECT message.id, message.seq, message.type, message.time_created,
+                    json_extract(message.data, '$.metadata.automation.id') AS automation_id,
+                    json_extract(message.data, '$.metadata.automation.name') AS automation_name,
+                    json_extract(message.data, '$.metadata.automation.run') AS automation_run,
+                    json_extract(message.data, '$.metadata.automation.dueAt') AS due_at,
+                    CASE WHEN message.type = 'user' AND json_type(message.data, '$.metadata.automation.id') = 'text'
+                        THEN json_extract(message.data, '$.text') END AS prompt,
+                    json_extract(message.data, '$.finish') AS finish,
+                    json_extract(message.data, '$.time.completed') AS completed_at,
+                    json_extract(message.data, '$.outcome') AS outcome,
+                    json_extract(message.data, '$.error.type') AS error_type,
+                    json_extract(message.data, '$.error.message') AS error_message,
+                    (SELECT json_group_array(text) FROM (
+                        SELECT json_extract(part.data, '$.text') AS text FROM session_part AS part
+                        WHERE part.session_id = message.session_id AND part.message_id = message.id
+                            AND message.type = 'assistant' AND part.type = 'text'
+                        ORDER BY part.ordinal
+                    )) AS response_parts
+                FROM session_message AS message
+                WHERE message.session_id = selected.id AND message.seq > {$sequence}
+                ORDER BY message.seq
+            )) AS messages
+        FROM selected
+        SQL;
     }
 
     /**

@@ -284,13 +284,13 @@ pending inputs are cancelled by their exact native inbox ids. a session interrup
 
 normal requests retain the existing MCP and skills configuration, native tool execution, the existing native non-interactive permission policy (non-required asks in the verified foreground scope may be approved once; required or unbound requests are not granted), and native CLI binding. native remote HTTP and local stdio MCP servers remain supported by OpenCode. each ask uses a new private server with the current config and token environment, so it does not inherit a previous runtime's dynamic registrations or old connections. do not use dynamic MCP registration to keep a normal turn's credentials alive across turns. unsupported/global headless forms are cancelled and reported as structured `opencode.form_unanswerable` errors, with the native request identity and cancellation status when known. ordinary native questions are cancelled without inventing a user answer.
 
-in streaming mode the client also emits `native_context` events with `type: native.context`, `harness: opencode`, `session_id`, `prompt_id`, and `state` (`prepared`, `delivered`, `settled`, or `detached`). observed deliveries/settlements also carry `native_event_id`, `native_sequence` and, when present, `input_id` or native `outcome`. `prepared` identifies the resolved session and intended message before admission; it is not delivery. `detached` means the per-turn client no longer has live ownership; it is not proof of native completion. these are lifecycle observations, not permission grants. on stream loss the client releases the live context and does not renew it automatically.
+in streaming mode the client also emits `native_context` events with `type: native.context`, `harness: opencode`, `session_id`, `prompt_id`, native `directory`, canonical `profile_data_directory`, and `state` (`prepared`, `delivered`, `settled`, or `detached`). observed deliveries/settlements also carry `native_event_id`, `native_sequence` and, when present, `input_id` or native `outcome`. `prepared` identifies the resolved session, location and intended message before admission; it is not delivery. `detached` means the per-turn client no longer has live ownership; it is not proof of native completion. these are lifecycle observations, not permission grants. on stream loss the client releases the live context and does not renew it automatically.
 
 OpenCode 2.4.5 attaches `params._meta["ai.opencode/sessionID"]` to native MCP tool calls, including regular calls over HTTP or stdio. it does not attach a per-input or per-execution authorization identity. a client that issues turn-specific MCP credentials must bind them to the actual selected native session and current allowed tool context, deny mismatched or unknown requests and revoke them on completion, stop, disconnect or worker restart. the same-session timer and prior/next native execution cannot be distinguished safely by session id alone; never grant independent autonomous MCP access using stale turn credentials or the lifecycle observations alone. native runtime MCP configuration is location-scoped, so the receiving consumer must enforce this gate before production use; a native target may otherwise see the same configured MCP server. the bridge adds no independent autonomous grants.
 
 ### independent opencode automation replies
 
-for a local isolated OpenCode v2 profile, a client can recover native automation replies without calling `ask()`, starting another OpenCode server or replaying a prompt:
+for an isolated OpenCode v2 profile, a client can recover native automation replies without calling `ask()`, starting another OpenCode server or replaying a prompt:
 
 ```php
 $history = aihelper::getOpenCodeAutomationTurns(
@@ -300,7 +300,25 @@ $history = aihelper::getOpenCodeAutomationTurns(
 );
 ```
 
-pass the exact profile and native session id; start with cursor `0` and subsequently pass only the returned `cursor`. empty profile/session arguments or negative cursors throw an invalid-argument exception. the read-only SQLite snapshot returns `null` for unavailable history, missing session or a cursor that is not a confirmed native boundary (do not advance the saved cursor). otherwise it returns `session_id`, `parent_session_id`, `child_session_ids` (direct children), `automation_targets` and `turns`. query children separately if needed; their replies never become the parent's reply. remote profiles are not read by this API.
+pass the exact profile and native session id; start with cursor `0` and subsequently pass only the returned `cursor`. an optional `cli_workdir` also binds local reads to the selected native directory. empty profile/session arguments or negative cursors throw an invalid-argument exception. the read-only SQLite snapshot returns `null` for unavailable history, missing session or a cursor that is not a confirmed native boundary (do not advance the saved cursor). otherwise it returns `session_id`, `parent_session_id`, `child_session_ids` (direct children), `automation_targets` and `turns`. query children separately if needed; their replies never become the parent's reply.
+
+the same reader works over SSH for a caller-authorized remote profile:
+
+```php
+$history = aihelper::getOpenCodeAutomationTurns(
+    cli_session_home: $remoteProfile,
+    session_id: $nativeSessionId,
+    after_sequence: $savedCursor,
+    cli_workdir: $nativeDirectory,
+    cli_ssh_host: $host,
+    cli_ssh_user: $user,
+    cli_ssh_port: $port,
+    cli_ssh_key: $privateKeyFile,
+    cli_ssh_known_hosts: $verifiedKnownHostsFile
+);
+```
+
+the trusted consumer supplies its currently authorized SSH route and exact profile/directory, not values selected by the model. retain the native `prepared` location and confirm that `profile_data_directory` matches the selected `cli_session_home/opencode/data/opencode` on that host. remote paths must be absolute and canonical; the remote host must supply `sqlite3` with JSON support and `realpath`. the separate read-only query uses strict host-key verification (the optional known-hosts file must already contain the independently verified key, otherwise OpenSSH's trusted default files are used), no multiplexed turn socket, reverse/agent forwarding, remote MCP context, database copy or inference. authentication failure, symlink/profile/location mismatch, unsupported schema or unverified cursor returns `null`. key cursor state by authorized host, canonical profile, native location, session and input identity. only query explicitly authorized sessions and their observed automation targets; a shared directory or native session alone cannot grant access.
 
 `automation_targets` lists actual OpenCode prompt automations created by the queried session whose stored native destination (`action.to.session`) is another existing session in the automation's project. entries contain `automation_id`, `target_session_id`, native `status` and `run_count` (admission state, not reply completion); `null` means the registry cannot be read and `[]` means no matching targets. this includes paused and completed automations so their recorded replies remain discoverable. a client can subscribe to the exact target session using the same history API and a separate cursor, and associate replies using the recorded automation IDs, not the prompt text or the target's parent relation. retain observed associations if a timer is later deleted; its missing current definition cannot establish new ownership. targets with multiple automation owners must not be presented as exclusive replies of one owner unless all input identities establish that ownership. no timers, sessions or permissions are created or changed by this reader; a separate native destination is not a separate security context. do not authorize autonomous MCP requests from a target mapping alone: the current native execution and permitted client tool context must be established, otherwise the client must deny the call.
 
