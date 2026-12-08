@@ -304,7 +304,7 @@ async function inspectProfile() {
         .split('\n');
     let models = [];
     let defaultModel = null;
-    if (keys.openrouter) {
+    if (keys.openrouter && available.some(id => id.trim().startsWith('openrouter/'))) {
         let snapshot = (await read('/api/model'))?.data;
         if (!Array.isArray(snapshot)) throw new Error();
         models = snapshot

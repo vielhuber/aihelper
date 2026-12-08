@@ -16113,10 +16113,7 @@ class ai_opencode extends ai_harness
         }
         $providers = $snapshot['keys'];
         if ($providers === []) {
-            return $this->harnessAuthStore('opencode') === null &&
-                !$this->isRemote() &&
-                !getenv('SYNTHETIC_API_KEY') &&
-                !getenv('OPENROUTER_API_KEY')
+            return $this->harnessAuthStore('opencode') === null && !$this->isRemote() && !getenv('SYNTHETIC_API_KEY')
                 ? get_class_vars(self::class)['models']
                 : [];
         }
