@@ -266,11 +266,29 @@ agy
 
 a successful terminal event followed by exit code `0` may return `success: true` with `response: ''`, including when streaming. missing completion events, aborts and provider errors do not qualify; ordinary empty api responses remain errors and retain their retry behavior.
 
-opencode requires the native v2 server/session API (verified with 2.4.5) and the Node.js bridge for both single-prompt and steering runs. each invocation uses a private, authenticated loopback server without additional npm packages. the bridge is the native API client; it no longer starts a second noninteractive CLI runner. log in to OpenCode Go or Synthetic in the native cli. for a dedicated profile, sign in with `XDG_DATA_HOME=<profile>/opencode/data` and `XDG_CONFIG_HOME=<profile>/opencode/config`, then pass that profile directory as `cli_auth_home` to `aihelper::create()`. the model catalog uses the native cli and keeps the provider prefix, for example `synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017`. isolated chats use the active key for the selected provider and keep their session database separate. existing v1 message logs and legacy `auth.json` keys remain readable.
+opencode requires the native v2 server/session API and the Node.js bridge for both single-prompt and steering runs. each invocation uses a private, authenticated loopback server without additional npm packages. the bridge is the native API client; it no longer starts a second noninteractive CLI runner. log in to OpenCode Go, Synthetic or OpenRouter in the native cli. for a dedicated OpenRouter profile:
+
+```sh
+XDG_DATA_HOME="$PROFILE/opencode/data" XDG_CONFIG_HOME="$PROFILE/opencode/config" opencode auth login openrouter --standalone
+```
+
+```php
+$ai = aihelper::create(
+    provider: 'opencode',
+    model: 'openrouter/openai/gpt-6.2-sol',
+    effort: 'xhigh',
+    cli_auth_home: '/path/to/profile',
+    cli_session_home: '/path/to/chat'
+);
+```
+
+OpenRouter uses the active native key of the selected authentication profile (including keys migrated by the native CLI from a supported legacy `auth.json`). `OPENROUTER_API_KEY` is also supported for unprofiled local use; explicit profiles do not inherit ambient provider keys. for SSH, connect OpenRouter in the authorized profile on the execution host. isolated chats keep their session database separate. the direct API provider `openrouter` remains unchanged.
+
+the profile catalog uses the native model listing and, for OpenRouter, its structured model snapshot on the same private leased server. discovery does not submit prompts; keep the auth directory separate from session/timer storage. Go and Synthetic retain their existing metadata and default selection. OpenRouter preserves the full model id, exposes the native `efforts`, `native_variants` and `effort_variants` (including confirmed `none`/`thinking` toggles via `none`/`high`) and the available tool/modality flags and token limits. base prices in `costs` are USD per token, including `input_cache_write`; missing rates are null and additional prices are in `cost_tiers` (`tier`, `costs`). actual billed costs come from native steps, not catalog estimates.
 
 opencode cli commands launched from the running harness use that same private server. the bridge publishes its native service registration in a run-specific state directory and routes cli commands through the native `--server` flag, without exporting the private password to the tool shell. each aihelper server also holds a nonblocking `flock` lease in the data directory reported by `opencode debug paths data`; a competing aihelper run fails with `opencode.profile_busy` instead of starting another server or inheriting its tool context. the lease lasts for the native server process, not the client request. this requires util-linux `flock` with `--no-fork` on the execution host and has been verified on Linux. service lifecycle changes and standalone execution are not available through the run's cli binding; a missing server causes the command to fail rather than start a competing service. these mechanisms protect cooperating aihelper runs, not independently started OpenCode servers outside the harness environment.
 
-opencode owns inference retries. aihelper never resubmits an accepted or unverified prompt. failures keep the existing response message and include structured `error` details and `partial_response` when available. `background_jobs` reports attached work separately from model output; verified jobs have their own deadline, including explicit background shell timeouts. a failed, interrupted or lost job is not a successful run. the headless run keeps a configured, available named web search provider; otherwise native `websearch` is disabled for that run only.
+opencode owns inference retries. aihelper never resubmits an accepted or unverified prompt. failures keep the existing response message and include structured `error` details and `partial_response` when available. errors may also include observed `native_input_ids`, `native_event_id`, `native_completion_id` and `native_message_id`; an unverified admission is not retry permission. `background_jobs` reports attached work separately from model output; verified jobs have their own deadline, including explicit background shell timeouts. a failed, interrupted or lost job is not a successful run. the headless run keeps a configured, available named web search provider; otherwise native `websearch` is disabled for that run only.
 
 `setInputCallback()` supplies follow-up text while any of the four harnesses is running; return `null` when no input is waiting. codex uses its app server, claude code its streaming input, opencode its native session steering API and antigravity its ACP server (agy 1.5 or newer).
 
@@ -368,7 +386,7 @@ the history reader does not keep a runtime alive. OpenCode v2.4.5 schedules auto
 
 #### dedicated prompt-only idle runtime
 
-for independently authorized text-only one-shot prompts, an owning client worker can opt into the separate native lifecycle on Linux with OpenCode v2.4.5:
+for independently authorized text-only one-shot prompts, an owning client worker can opt into the separate native lifecycle on Linux with OpenCode v2.4.5 or v2.4.6 (OpenRouter requires v2.4.6):
 
 ```php
 $result = aihelper::runOpenCodePromptAutomations(
@@ -383,7 +401,7 @@ $result = aihelper::runOpenCodePromptAutomations(
 );
 ```
 
-this is a blocking ownership operation for a separate worker, not an `ask()` invocation. the consumer explicitly approves the text, model/inference-only credential, one-shot times with offsets, and lifetime (1–86400 seconds); it must choose an unused absolute profile path below an existing canonical private parent. supported model selections are `opencode-go/<model>` and `synthetic/<model>` if the native model catalog confirms the configuration, or `openai-compatible/<model>` with an explicitly trusted `inference_endpoint` (HTTPS, or loopback HTTP for isolated local inference). no arbitrary native config, MCP servers, shell/code/event/recurring automation actions, skills, attachments, existing profiles or remote runtime arguments are accepted. timers are created and delivered only through the native OpenCode automation API; the adapter never submits a foreground prompt or runs a separate scheduler.
+this is a blocking ownership operation for a separate worker, not an `ask()` invocation. the consumer explicitly approves the text, model/inference-only credential, one-shot times with offsets, and lifetime (1–86400 seconds); it must choose an unused absolute profile path below an existing canonical private parent. supported model selections are `opencode-go/<model>`, `synthetic/<model>` and `openrouter/<publisher>/<model>` if the native model catalog confirms the configuration, or `openai-compatible/<model>` with an explicitly trusted `inference_endpoint` (HTTPS, or loopback HTTP for isolated local inference). no arbitrary native config, MCP servers, shell/code/event/recurring automation actions, skills, attachments, existing profiles or remote runtime arguments are accepted. timers are created and delivered only through the native OpenCode automation API; the adapter never submits a foreground prompt or runs a separate scheduler.
 
 the runtime uses a new native data/config/home/cache/state/work directory, an allowlisted environment with only the explicit inference credential, no project or inherited skills/config, and no system OpenCode config (its presence is rejected). the native server has its own authenticated private loopback endpoint and the established exclusive OS lease. before provisioning, the runtime verifies native version, location, effective model tool capability, deny permissions, loaded config, native MCP catalog and built-in plugin provenance. session permissions deny every tool, and no permission/form is granted. unexpected tool activity or uncertain completion fails closed. the dedicated profile is marked so normal `ask()` cannot later reuse it. the boundary assumes a trusted local OS account and installed binary, not isolation from an adversarial process that controls that same account.
 
@@ -481,6 +499,8 @@ aihelper::purgeCliApiRequestLogs(
 ```
 
 aihelper uses the weekly credit balance from the [Synthetic quota response](https://dev.synthetic.new/docs/synthetic/quotas) when available. `regenerates: true` indicates that `resets_at` is the next incremental credit refill. accounts with the legacy request allowance return a `subscription` window with `requests` and `limit_requests`. missing quotas are omitted. failures are logged when logging is configured. if no quota can be returned and an authenticated request failed, the method throws that error.
+
+OpenRouter is pay as you go and does not add quota rows to `getCliUsageLimits()`; Go and Synthetic quotas are unchanged. native OpenRouter request records in `getCliApiRequests()` use `source: opencode`, the full `model: openrouter/<publisher>/<model>`, `native_provider: openrouter` and `native_model_id` (the upstream id). usage and costs are taken from native records; grouping keeps OpenRouter models separate from other providers.
 
 `getCliUsageLimits()` renews expired native Codex, Claude Code and Antigravity OAuth credentials through the installed CLI before querying usage. No prompt is sent, no model response is generated, and no chat session is persisted. The CLI keeps ownership of token rotation and credential storage. A missing or revoked refresh token still requires signing in again; existing cached usage remains available on failure.
 

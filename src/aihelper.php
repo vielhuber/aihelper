@@ -3012,7 +3012,7 @@ abstract class aihelper
                        ORDER BY p.time_created ASC LIMIT 1";
                 $where = [
                     "json_extract(m.data, '$.role') = 'assistant'",
-                    "json_extract(m.data, '$.providerID') IN ('opencode-go', 'synthetic')"
+                    "json_extract(m.data, '$.providerID') IN ('opencode-go', 'synthetic', 'openrouter')"
                 ];
                 $parameters = [];
                 if ($date_from_time !== false) {
@@ -3053,8 +3053,9 @@ abstract class aihelper
                     $request = $make_local(
                         $opencode_database,
                         date(\DateTimeInterface::ATOM, (int) floor((float) $entry['time_created'] / 1000)),
-                        ($data['providerID'] ?? null) === 'synthetic' && isset($data['modelID'])
-                            ? 'synthetic/' . $data['modelID']
+                        in_array($data['providerID'] ?? null, ['synthetic', 'openrouter'], strict: true) &&
+                        isset($data['modelID'])
+                            ? $data['providerID'] . '/' . $data['modelID']
                             : $data['modelID'] ?? null,
                         [
                             'input_tokens' => (int) ($tokens['input'] ?? 0),
@@ -3067,6 +3068,13 @@ abstract class aihelper
                         is_array($user_part) ? ($user_part['text'] ?? null) : null,
                         isset($entry['directory']) ? (string) $entry['directory'] : null
                     );
+                    if ($data['providerID'] === 'openrouter') {
+                        $request['native_provider'] = $data['providerID'];
+                        $request['native_model_id'] = $data['modelID'] ?? null;
+                        $request['usage']['reasoning_tokens'] = (int) ($tokens['reasoning'] ?? 0);
+                        $request['usage']['total_tokens'] = isset($tokens['total']) ? (int) $tokens['total'] : null;
+                        $request['usage']['costs'] = is_numeric($data['cost'] ?? null) ? (float) $data['cost'] : null;
+                    }
                     $request['file'] = null;
                     $request['session_id'] = (string) ($entry['session_id'] ?? '');
                     $started_at = (int) ($data['time']['created'] ?? 0);
@@ -3226,6 +3234,9 @@ abstract class aihelper
             foreach ($requests as $row) {
                 if (($row['project'] ?? '') !== '') {
                     $key = ($row['source'] ?? 'proxy') . '|project:' . $row['project'];
+                    if (($row['native_provider'] ?? null) === 'openrouter') {
+                        $key .= '|model:' . $row['model'];
+                    }
                 } else {
                     $key = $row['group_key'] ?? '';
                 }
@@ -3233,10 +3244,16 @@ abstract class aihelper
                     $grouped[$key] = $row;
                     continue;
                 }
+                $unknownCost =
+                    ($row['native_provider'] ?? null) === 'openrouter' &&
+                    (!isset($grouped[$key]['usage']['costs']) || !isset($row['usage']['costs']));
                 $grouped[$key]['usage'] = $sum_usage(
                     is_array($grouped[$key]['usage'] ?? null) ? $grouped[$key]['usage'] : [],
                     is_array($row['usage'] ?? null) ? $row['usage'] : []
                 );
+                if ($unknownCost) {
+                    $grouped[$key]['usage']['costs'] = null;
+                }
                 $grouped[$key]['calls'] = ($grouped[$key]['calls'] ?? 1) + ($row['calls'] ?? 1);
                 if (($to_time($row['time'] ?? null) ?? 0) > ($to_time($grouped[$key]['time'] ?? null) ?? 0)) {
                     $grouped[$key]['time'] = $row['time'];
@@ -6084,7 +6101,7 @@ abstract class aihelper
             if (!isset($model['name'])) {
                 continue;
             }
-            $normalized_models[] = [
+            $normalized = [
                 'name' => $model['name'],
                 'owned_by' => $model['owned_by'] ?? null,
                 'context_length' => $model['context_length'] ?? 128000,
@@ -6114,6 +6131,13 @@ abstract class aihelper
                 'default' => isset($model['default']) ? $model['default'] : false,
                 'test' => isset($model['test']) ? $model['test'] : false
             ];
+            $normalized_models[] =
+                $normalized +
+                array_intersect_key($model, [
+                    'native_variants' => true,
+                    'effort_variants' => true,
+                    'cost_tiers' => true
+                ]);
         }
 
         $artificial_analysis_api_key = $_SERVER['ARTIFICIAL_ANALYSIS_API_KEY'] ?? null;
@@ -15584,7 +15608,8 @@ class ai_opencode extends ai_harness
 
     private const PROVIDER_KEY_VARIABLES = [
         'opencode-go' => 'OPENCODE_API_KEY',
-        'synthetic' => 'SYNTHETIC_API_KEY'
+        'synthetic' => 'SYNTHETIC_API_KEY',
+        'openrouter' => 'OPENROUTER_API_KEY'
     ];
 
     protected ?array $automation_history_state = null;
@@ -15604,6 +15629,20 @@ class ai_opencode extends ai_harness
     protected function retriesWholeRequest(): bool
     {
         return false;
+    }
+
+    /**
+     * Preserve even fractional-cent native OpenRouter costs without a catalog-price fallback.
+     */
+    protected function addCosts(mixed $response, array &$return): void
+    {
+        if (!str_starts_with((string) $this->model, 'openrouter/')) {
+            parent::addCosts($response, $return);
+            return;
+        }
+        $return['costs'] += $this->harness_costs ?? 0.0;
+        $return['output_tokens'] =
+            ($return['output_tokens'] ?? 0) + (int) ($response->result->usage->output_tokens ?? 0);
     }
 
     /**
@@ -15637,15 +15676,17 @@ class ai_opencode extends ai_harness
                 'delivery' => match ($phase) {
                     'startup' => 'not_submitted',
                     'steering' => 'unknown',
-                    default => isset($turn->prompt_id) || isset($turn->assistant_id) || $providerError
-                        ? 'accepted'
-                        : 'unknown'
+                    default => isset($turn->prompt_id) || isset($turn->assistant_id) ? 'accepted' : 'unknown'
                 },
-                'native_prompt_id' => $phase === 'steering' ? $event['promptID'] ?? null : $turn->prompt_id ?? null,
+                'native_prompt_id' => $event['promptID'] ?? ($phase === 'steering' ? null : $turn->prompt_id ?? null),
                 'native_request_id' => $event['requestID'] ?? null,
                 'native_request_session_id' => isset($event['requestID']) ? $event['sessionID'] ?? null : null,
                 'native_request_status' => $event['requestStatus'] ?? null,
                 'native_outcome' => $event['nativeOutcome'] ?? null,
+                'native_input_ids' => $event['nativeInputIDs'] ?? null,
+                'native_completion_id' => $event['nativeCompletionID'] ?? null,
+                'native_message_id' => $event['nativeMessageID'] ?? null,
+                'native_event_id' => $event['nativeEventID'] ?? null,
                 'http_status' => is_int($status) && $status >= 100 && $status <= 599 ? $status : null,
                 'request_id' =>
                     is_string($requestId) && preg_match('/^[a-zA-Z0-9._:\/-]{1,200}$/D', $requestId) === 1
@@ -16066,70 +16107,92 @@ class ai_opencode extends ai_harness
 
     public function fetchModelsFromProvider(): array
     {
-        $profile = $this->harnessAuthStore('opencode');
-        $providers = [];
-        foreach (array_keys(self::PROVIDER_KEY_VARIABLES) as $provider) {
-            $key = $this->openCodeApiKey($provider);
-            if ($key !== null) {
-                $providers[$provider] = hash('sha256', $key);
-            }
+        $snapshot = $this->inspectOpenCodeProfile(catalog: true);
+        if ($snapshot === null) {
+            return [];
         }
-        $offline =
-            $profile === null && ($providers === [] || isset($providers['opencode-go']))
+        $providers = $snapshot['keys'];
+        if ($providers === []) {
+            return $this->harnessAuthStore('opencode') === null &&
+                !$this->isRemote() &&
+                !getenv('SYNTHETIC_API_KEY') &&
+                !getenv('OPENROUTER_API_KEY')
                 ? get_class_vars(self::class)['models']
                 : [];
-        if ($providers === []) {
-            return $offline;
         }
-
-        $binary = parent::resolveBinary();
-        if ($binary === null) {
-            return $offline;
-        }
-        $command = 'env';
-        if ($profile !== null) {
-            $command .=
-                ' -u OPENCODE_CONFIG -u OPENCODE_CONFIG_CONTENT -u OPENCODE_API_KEY -u SYNTHETIC_API_KEY' .
-                ' XDG_DATA_HOME=' .
-                escapeshellarg($profile . '/data') .
-                ' XDG_CONFIG_HOME=' .
-                escapeshellarg($profile . '/config');
-        }
-        if ($profile !== null || $this->isolate_harness_config === true) {
-            $command .= ' OPENCODE_PURE=1 OPENCODE_DISABLE_PROJECT_CONFIG=true';
-        }
-        $command .= ' OPENCODE_DISABLE_FREE_MODELS=1 timeout 12 ' . escapeshellarg($binary) . ' models --standalone';
-        if ($profile === null && $this->isolate_harness_config !== true && $this->workdir !== null) {
-            $command = 'cd ' . escapeshellarg($this->workdir) . ' 2>/dev/null && ' . $command;
-        }
-        if ($this->isRemote()) {
-            $command = implode(
-                ' ',
-                array_map('escapeshellarg', array_merge($this->sshCommand(), [$this->remoteShell($command)]))
-            );
-        }
-        static $catalogs = [];
-        $catalogKey = hash(
-            'sha256',
-            serialize([$command, getcwd(), getenv('XDG_DATA_HOME'), getenv('XDG_CONFIG_HOME'), $providers])
-        );
-        if (($catalogs[$catalogKey]['expires'] ?? 0) <= time()) {
-            exec($command . ' 2>/dev/null', $output, $status);
-            if ($status !== 0) {
-                return $offline;
-            }
-            $catalogs[$catalogKey] = ['ids' => $output, 'expires' => time() + 60];
-        }
-
         $metadata = [];
         foreach (array_keys($providers) as $provider) {
-            $metadata[$provider] = array_column($this->fetchModelsDevProvider($provider), null, 'name');
+            if ($provider !== 'openrouter') {
+                $metadata[$provider] = array_column($this->fetchModelsDevProvider($provider), null, 'name');
+            }
+        }
+        foreach ($snapshot['models'] as $native) {
+            $capabilities = $native['capabilities'] ?? [];
+            $input = is_array($capabilities['input'] ?? null) ? $capabilities['input'] : [];
+            $output = is_array($capabilities['output'] ?? null) ? $capabilities['output'] : [];
+            if (
+                ($native['enabled'] ?? false) !== true ||
+                ($native['type'] ?? 'chat') !== 'chat' ||
+                ($native['limit']['context'] ?? 0) <= 0 ||
+                ($native['limit']['output'] ?? 0) <= 0 ||
+                (isset($capabilities['input']) && !in_array('text', $input, strict: true)) ||
+                (isset($capabilities['output']) && !in_array('text', $output, strict: true))
+            ) {
+                continue;
+            }
+            $variants = array_column($native['variants'] ?? [], 'id');
+            $efforts = array_values(array_intersect($variants, $this->getEffortValues()));
+            $effortVariants = array_combine($efforts, $efforts);
+            foreach ($native['variants'] ?? [] as $variant) {
+                if ($variant['id'] === 'thinking' && ($variant['thinking'] ?? false)) {
+                    $effortVariants['high'] ??= 'thinking';
+                }
+            }
+            $rates = ['input' => null, 'input_cached' => null, 'input_cache_write' => null, 'output' => null];
+            $tiers = [];
+            foreach ($native['cost'] ?? [] as $cost) {
+                $price = array_map(
+                    static fn($value): ?float => is_numeric($value) && is_finite((float) $value)
+                        ? (float) $value / 1_000_000
+                        : null,
+                    [
+                        'input' => $cost['input'] ?? null,
+                        'input_cached' => $cost['cache']['read'] ?? null,
+                        'input_cache_write' => $cost['cache']['write'] ?? null,
+                        'output' => $cost['output'] ?? null
+                    ]
+                );
+                if (isset($cost['tier'])) {
+                    $tiers[] = ['tier' => $cost['tier'], 'costs' => $price];
+                    continue;
+                }
+                $rates = $price;
+            }
+            $metadata['openrouter'][$native['id']] = [
+                'context_length' => $native['limit']['context'],
+                'max_output_tokens' => $native['limit']['output'],
+                'costs' => $rates,
+                'cost_tiers' => $tiers,
+                'supports_temperature' => ($capabilities['temperature'] ?? false) === true,
+                'supports_tools' => ($capabilities['tools'] ?? false) === true,
+                'supports_text_to_image' => in_array('image', $output, strict: true),
+                'supports_text_to_audio' => in_array('audio', $output, strict: true),
+                'supports_image_to_text' => in_array('image', $input, strict: true),
+                'supports_audio_to_text' => in_array('audio', $input, strict: true),
+                'supports_effort' => array_diff(array_keys($effortVariants), ['none']) !== [],
+                'efforts' => array_keys($effortVariants),
+                'native_variants' => $variants,
+                'effort_variants' => $effortVariants
+            ];
         }
         $models = [];
-        foreach ($catalogs[$catalogKey]['ids'] as $id) {
+        foreach ($snapshot['ids'] as $id) {
             $id = trim($id);
-            [$provider, $name] = array_pad(explode('/', $id, 2), 2, '');
+            [$provider, $name] = array_pad(explode('/', $id, limit: 2), length: 2, value: '');
             if (!isset($providers[$provider]) || $name === '' || preg_match('/\s/', $name) === 1) {
+                continue;
+            }
+            if ($provider === 'openrouter' && !isset($metadata[$provider][$name])) {
                 continue;
             }
             $model = $metadata[$provider][$name] ?? [];
@@ -16138,7 +16201,17 @@ class ai_opencode extends ai_harness
             $models[$id] = $model;
         }
         if ($models !== []) {
-            $default = isset($models['opencode-go/kimi-k3']) ? 'opencode-go/kimi-k3' : array_key_first($models);
+            $existing = array_filter(
+                array_keys($models),
+                static fn(string $id): bool => !str_starts_with($id, 'openrouter/')
+            );
+            $default = $snapshot['default'] ?? null;
+            if ($default === null || !isset($models[$default])) {
+                $default = array_key_first($models);
+            }
+            if ($existing !== []) {
+                $default = isset($models['opencode-go/kimi-k3']) ? 'opencode-go/kimi-k3' : reset($existing);
+            }
             $models[$default]['default'] = $models[$default]['test'] = true;
         }
         return array_values($models);
@@ -16456,12 +16529,81 @@ class ai_opencode extends ai_harness
     }
 
     /**
+     * Inspect the native credential store and optionally its effective model catalog under one private lease.
+     */
+    protected function inspectOpenCodeProfile(bool $catalog): ?array
+    {
+        $binary = parent::resolveBinary();
+        if ($binary === null) {
+            return ['keys' => [], 'ids' => [], 'models' => [], 'default' => null];
+        }
+        $profile = $this->harnessAuthStore('opencode');
+        $command = 'env';
+        if ($profile !== null) {
+            $command .=
+                ' XDG_DATA_HOME=' .
+                escapeshellarg($profile . '/data') .
+                ' XDG_CONFIG_HOME=' .
+                escapeshellarg($profile . '/config');
+        }
+        if ($profile !== null || $this->isolate_harness_config === true) {
+            $command .= ' OPENCODE_PURE=1 OPENCODE_DISABLE_PROJECT_CONFIG=true';
+        }
+        $command .=
+            ' OPENCODE_DISABLE_FREE_MODELS=1 node --input-type=module - --aihelper-profile ' .
+            escapeshellarg($binary) .
+            ' 20 ' .
+            escapeshellarg(
+                json_encode(
+                    [
+                        'catalog' => $catalog,
+                        'providers' => self::PROVIDER_KEY_VARIABLES,
+                        'explicitProfile' => $profile !== null,
+                        'allowEnvironment' => $profile === null && !$this->isRemote()
+                    ],
+                    JSON_THROW_ON_ERROR
+                )
+            );
+        if ($profile === null && $this->isolate_harness_config !== true && $this->workdir !== null) {
+            $command = 'cd ' . escapeshellarg($this->workdir) . ' 2>/dev/null && ' . $command;
+        }
+        $command = $this->isRemote()
+            ? array_merge($this->sshCommand(), [$this->remoteShell($command)])
+            : ['bash', '-c', $this->shellPrelude() . $command];
+        $process = proc_open(
+            $command,
+            [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['file', '/dev/null', 'a']],
+            $pipes
+        );
+        if (!is_resource($process)) {
+            return null;
+        }
+        $source = (string) file_get_contents(__DIR__ . '/harness/opencode.mjs');
+        $written = fwrite($pipes[0], $source);
+        fclose($pipes[0]);
+        $output = stream_get_contents($pipes[1]);
+        fclose($pipes[1]);
+        if (proc_close($process) !== 0 || $written !== strlen($source)) {
+            return null;
+        }
+        $snapshot = json_decode((string) $output, associative: true);
+        return is_array($snapshot['keys'] ?? null) &&
+            is_array($snapshot['ids'] ?? null) &&
+            is_array($snapshot['models'] ?? null)
+            ? $snapshot
+            : null;
+    }
+
+    /**
      * Read the active provider key without sharing the profile's session database.
      */
     protected function openCodeApiKey(string $provider): ?string
     {
         if (!isset(self::PROVIDER_KEY_VARIABLES[$provider])) {
             return null;
+        }
+        if ($provider === 'openrouter') {
+            return $this->inspectOpenCodeProfile(catalog: false)['keys'][$provider] ?? null;
         }
         $authStore = $this->harnessAuthStore('opencode');
         $base =
@@ -16526,19 +16668,20 @@ class ai_opencode extends ai_harness
         $authStore = $this->harnessAuthStore('opencode');
         $store = $this->harnessStore('opencode') ?? $authStore;
         if ($store !== null) {
-            $native =
-                $authStore !== null
-                    ? $authStore . '/data/opencode'
-                    : rtrim($this->userHome(), '/') . '/.local/share/opencode';
-            $this->prepareHarnessStore([$native, $store . '/data/opencode', $store . '/config'], []);
+            $this->prepareHarnessStore([$store . '/data/opencode', $store . '/config'], []);
             $overrides['XDG_DATA_HOME'] = $store . '/data';
             $overrides['XDG_CONFIG_HOME'] = $store . '/config';
+            $overrides['OPENCODE_DB'] = '';
         }
         if ($authStore !== null) {
             $overrides += array_fill_keys(self::PROVIDER_KEY_VARIABLES, '');
+            $overrides['OPENCODE_CONFIG'] = '';
+            $overrides['OPENCODE_CONFIG_CONTENT'] = '';
         }
         $provider = explode('/', $this->model ?? 'opencode-go', 2)[0];
         $key = $this->openCodeApiKey($provider);
+        $overrides['AIHELPER_OPENCODE_AUTH_UNAVAILABLE'] =
+            $authStore !== null && $provider === 'openrouter' && $key === null ? '1' : '0';
         if ($key !== null) {
             $overrides[self::PROVIDER_KEY_VARIABLES[$provider]] = $key;
         }
@@ -16644,15 +16787,20 @@ class ai_opencode extends ai_harness
         $model = null;
         if ($this->model !== null) {
             [$provider, $modelId] = explode('/', $this->model, limit: 2);
-            $efforts = ['minimal', 'low', 'medium', 'high', 'max'];
+            $efforts = $provider === 'openrouter' ? [] : ['minimal', 'low', 'medium', 'high', 'max'];
+            $variants = null;
             foreach ($this->models as $availableModel) {
                 if ($availableModel['name'] === $this->model) {
                     $efforts = $availableModel['efforts'];
+                    $variants = $availableModel['effort_variants'] ?? null;
                     break;
                 }
             }
             $model = ['providerID' => $provider, 'id' => $modelId];
-            if (in_array($this->effort, $efforts, strict: true)) {
+            if ($this->effort !== null && isset($variants[$this->effort])) {
+                $model['variant'] = $variants[$this->effort];
+            }
+            if ($variants === null && in_array($this->effort, $efforts, strict: true)) {
                 $model['variant'] = $this->effort;
             }
         }

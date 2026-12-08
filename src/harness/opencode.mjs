@@ -51,7 +51,8 @@ if (process.argv[2] === '--aihelper-client') {
 }
 
 let promptRuntime = process.argv[2] === '--aihelper-prompt-runtime';
-let [binary, timeoutSeconds, rawOptions] = process.argv.slice(promptRuntime ? 3 : 2);
+let profileInspection = process.argv[2] === '--aihelper-profile';
+let [binary, timeoutSeconds, rawOptions] = process.argv.slice(promptRuntime || profileInspection ? 3 : 2);
 let options = promptRuntime ? {} : JSON.parse(rawOptions);
 let fallbackRuntime = Number(timeoutSeconds) * 1000;
 let password = randomBytes(32).toString('base64url');
@@ -164,17 +165,18 @@ async function startServer() {
             ...command
         ];
     }
-    server = spawn('flock', ['--nonblock', '--no-fork', '--conflict-exit-code', '75', profileLock, ...command], {
+    let lease = profileInspection ? ['--wait', '5'] : ['--nonblock'];
+    server = spawn('flock', [...lease, '--no-fork', '--conflict-exit-code', '75', profileLock, ...command], {
         env: environment
     });
-    if (promptRuntime) server.stderr.resume();
+    if (promptRuntime || profileInspection) server.stderr.resume();
     else server.stderr.pipe(process.stderr);
     let output = createInterface({ input: server.stdout });
     let ready = false;
     let [line] = await Promise.race([
-        once(output, 'line', { signal: AbortSignal.timeout(5000) }),
+        once(output, 'line', { signal: AbortSignal.timeout(profileInspection ? 10000 : 5000) }),
         once(server, 'close').then(([code]) => {
-            if (!promptRuntime && !ready && code === 75) {
+            if (!promptRuntime && !profileInspection && !ready && code === 75) {
                 fail('opencode.profile_busy', 'An aihelper OpenCode server already owns this profile.', {
                     phase: 'startup'
                 });
@@ -198,6 +200,138 @@ async function shutdownServer() {
     clearTimeout(cleanup);
 }
 
+function nativeStoragePath(name) {
+    let path = execFileSync(binary, ['debug', 'paths', name], {
+        env: environment,
+        encoding: 'utf8',
+        timeout: 5000
+    }).trim();
+    if (!isAbsolute(path)) throw new Error('Invalid OpenCode storage path.');
+    return path;
+}
+
+async function nativeProfile(profile = nativeStoragePath('data')) {
+    await mkdir(profile, { recursive: true, mode: 0o700 });
+    profileDataDirectory = await realpath(profile);
+    let dedicated = await lstat(join(profileDataDirectory, '.aihelper-prompt-runtime')).catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+        return null;
+    });
+    if (dedicated) {
+        if (!profileInspection)
+            fail('opencode.prompt_runtime_profile', 'A dedicated prompt-only profile cannot run an ordinary turn.', {
+                phase: 'startup'
+            });
+        throw new Error('Cannot reuse a dedicated prompt-only profile.');
+    }
+    profileLock = join(profileDataDirectory, '.aihelper-server.lock');
+    await writeFile(profileLock, '', { flag: 'a', mode: 0o600 });
+}
+
+function hasNativeCatalogMetadata(model) {
+    // A config-only model can synthesize a placeholder with default capabilities and limits.
+    return model.time?.released > 0 || model.cost?.length > 0;
+}
+
+async function inspectProfile() {
+    let providers = options.providers;
+    if (!options.allowEnvironment) for (let variable of Object.values(providers)) delete environment[variable];
+    if (options.explicitProfile) {
+        delete environment.OPENCODE_DB;
+        delete environment.OPENCODE_CONFIG;
+        delete environment.OPENCODE_CONFIG_CONTENT;
+    }
+    environment.OPENCODE_DISABLE_AUTOUPDATE = 'true';
+    environment.OPENCODE_CONFIG_CONTENT = JSON.stringify({
+        ...JSON.parse(environment.OPENCODE_CONFIG_CONTENT || '{}'),
+        automations: false,
+        warming: false,
+        websearch: false
+    });
+    let profile = nativeStoragePath('data');
+    let database = nativeStoragePath('db');
+    let legacyAuth = join(profile, 'auth.json');
+    let hasEnvironment = Object.values(providers).some(variable => environment[variable]?.trim());
+    let exists = name =>
+        lstat(name).then(
+            () => true,
+            error => {
+                if (error.code !== 'ENOENT') throw error;
+                return false;
+            }
+        );
+    if (!(await exists(database)) && !(await exists(legacyAuth)) && !hasEnvironment)
+        return { keys: {}, ids: [], models: [], default: null };
+    await nativeProfile(profile);
+    if (
+        options.explicitProfile &&
+        ((await realpath(dirname(database))) !== profileDataDirectory ||
+            ((await exists(database)) && dirname(await realpath(database)) !== profileDataDirectory) ||
+            ((await exists(legacyAuth)) && dirname(await realpath(legacyAuth)) !== profileDataDirectory))
+    )
+        throw new Error('OpenCode authentication storage does not match its profile.');
+    clientDirectory = await mkdtemp(join(tmpdir(), 'aihelper-opencode-'));
+    environment.XDG_STATE_HOME = join(clientDirectory, 'state');
+    await startServer();
+    // This is the credential list used by the native auth export command.
+    let credentials = (await read('/api/credential'))?.data;
+    if (!Array.isArray(credentials)) throw new Error();
+    let keys = {};
+    let active = new Set();
+    for (let credential of credentials) {
+        let provider = credential.integrationID;
+        if (!Object.hasOwn(providers, provider) || credential.active !== true) continue;
+        if (active.has(provider)) throw new Error();
+        active.add(provider);
+        if (credential.value?.type === 'key' && credential.value.key?.trim()) keys[provider] = credential.value.key;
+    }
+    if (options.allowEnvironment)
+        for (let [provider, variable] of Object.entries(providers)) {
+            if (!active.has(provider) && environment[variable]?.trim()) keys[provider] = environment[variable];
+        }
+    if (!options.catalog) {
+        return { keys: keys.openrouter ? { openrouter: keys.openrouter } : {}, ids: [], models: [] };
+    }
+    if (!Object.keys(keys).length) return { keys: {}, ids: [], models: [], default: null };
+
+    // The CLI waits for native plugin/catalog settlement before listing models on this very server.
+    let available = execFileSync(binary, ['models', '--server', endpoint.href], {
+        env: environment,
+        encoding: 'utf8',
+        timeout: 15000
+    })
+        .trim()
+        .split('\n');
+    let models = [];
+    let defaultModel = null;
+    if (keys.openrouter) {
+        let snapshot = (await read('/api/model'))?.data;
+        if (!Array.isArray(snapshot)) throw new Error();
+        models = snapshot
+            .filter(model => model.providerID === 'openrouter' && hasNativeCatalogMetadata(model))
+            .map(({ id, type, enabled, capabilities, limit, cost, variants }) => ({
+                id,
+                type,
+                enabled,
+                capabilities,
+                limit,
+                cost,
+                variants: variants?.map(variant => ({
+                    id: variant.id,
+                    thinking: variant.settings?.reasoning?.enabled === true
+                }))
+            }));
+        let nativeDefault = (await read('/api/model/default').catch(() => null))?.data;
+        if (nativeDefault) defaultModel = `${nativeDefault.providerID}/${nativeDefault.id}`;
+    }
+    return {
+        keys: Object.fromEntries(Object.keys(keys).map(provider => [provider, true])),
+        ids: available,
+        models,
+        default: defaultModel
+    };
+}
+
 async function isolatedPromptRuntime() {
     let profile;
     let owner;
@@ -218,7 +352,7 @@ async function isolatedPromptRuntime() {
         let approved = JSON.parse(initial.value);
         void messages.next().then(stopRuntime, stopRuntime);
         let model = String(approved.model ?? '').match(
-            /^(opencode-go|synthetic|openai-compatible)\/([a-zA-Z0-9_.:/-]+)$/
+            /^(opencode-go|synthetic|openrouter|openai-compatible)\/([a-zA-Z0-9_.:/-]+)$/
         );
         if (
             process.platform !== 'linux' ||
@@ -287,7 +421,7 @@ async function isolatedPromptRuntime() {
         ]) {
             await mkdir(path, { recursive: true, mode: 0o700 });
         }
-        await writeFile(join(nativeData, '.aihelper-prompt-runtime'), '2.4.5\n', { flag: 'wx', mode: 0o600 });
+        await writeFile(join(nativeData, '.aihelper-prompt-runtime'), 'prompt-runtime\n', { flag: 'wx', mode: 0o600 });
         profileLock = join(nativeData, '.aihelper-server.lock');
         await writeFile(profileLock, '', { flag: 'wx', mode: 0o600 });
         let permissions = [{ action: '*', resource: '*', effect: 'deny' }];
@@ -347,15 +481,16 @@ async function isolatedPromptRuntime() {
             timeout: 5000
         }).trim();
         let versionData = join(profile, 'version-check');
+        let version;
         try {
-            if (
-                execFileSync(binary, ['--version'], {
-                    env: { ...environment, XDG_DATA_HOME: versionData },
-                    encoding: 'utf8',
-                    timeout: 5000
-                }).trim() !== 'opencode v2.4.5'
-            )
-                throw new Error();
+            version = execFileSync(binary, ['--version'], {
+                env: { ...environment, XDG_DATA_HOME: versionData },
+                encoding: 'utf8',
+                timeout: 5000
+            })
+                .trim()
+                .match(/^opencode v(2\.4\.[56])$/)?.[1];
+            if (!version || (model[1] === 'openrouter' && version !== '2.4.6')) throw new Error();
         } finally {
             await rm(versionData, { recursive: true, force: true });
         }
@@ -365,7 +500,7 @@ async function isolatedPromptRuntime() {
         await startServer();
         let info = await read('/api/info');
         let location = await read('/api/location');
-        if (info?.version !== '2.4.5' || location?.directory !== workdir) throw new Error();
+        if (info?.version !== version || location?.directory !== workdir) throw new Error();
         let entries = await read(`/api/config?${new URLSearchParams({ 'location[directory]': workdir })}`);
         let documents = entries?.filter(entry => entry.type === 'document') ?? [];
         if (
@@ -400,6 +535,7 @@ async function isolatedPromptRuntime() {
             );
             if (
                 effectiveModel?.capabilities?.tools === false &&
+                (model[1] !== 'openrouter' || hasNativeCatalogMetadata(effectiveModel)) &&
                 ['opencode.config.policy', 'opencode.config.websearch'].every(id =>
                     plugins.data.some(plugin => plugin.id === id && plugin.state.status === 'active')
                 )
@@ -1161,6 +1297,8 @@ async function handleEvent(event) {
                 emit({
                     type: 'error',
                     sessionID: session,
+                    nativeInputIDs: [...deliveredInputs],
+                    nativeEventID: event.id,
                     nativeOutcome: outcome,
                     error: data.error ?? { type: 'aborted', message: `OpenCode execution ${outcome}.` }
                 });
@@ -1649,6 +1787,7 @@ async function reconcile() {
     deliveredInputs.add(promptID);
     let verified = false;
     let other = false;
+    let failure;
     for (let message of records) {
         if (message.type === 'idle') {
             verified = message.outcome === 'succeeded';
@@ -1657,10 +1796,15 @@ async function reconcile() {
                 emit({
                     type: 'error',
                     nativeOutcome: message.outcome,
-                    error: message.error ?? { type: 'aborted', message: `OpenCode execution ${message.outcome}.` }
+                    nativeInputIDs: [...deliveredInputs],
+                    nativeCompletionID: message.id,
+                    nativeMessageID: failure?.id,
+                    error: message.error ??
+                        failure?.error ?? { type: 'aborted', message: `OpenCode execution ${message.outcome}.` }
                 });
             }
             if (!verified) break;
+            failure = undefined;
             continue;
         }
         if (message.type === 'user' || message.type === 'synthetic') {
@@ -1692,12 +1836,35 @@ async function reconcile() {
             }
         }
         if (message.finish && message.time.completed !== undefined) finishStep(message.id, message, timestamp);
-        if (message.error && !terminalError && !stopping && message.time.completed !== undefined) {
-            terminalError = true;
-            emit({ type: 'error', error: message.error });
-        }
+        if (message.error && message.time.completed !== undefined) failure = message;
+    }
+    if (!verified && failure && !terminalError && !stopping) {
+        terminalError = true;
+        emit({
+            type: 'error',
+            nativeInputIDs: [...deliveredInputs],
+            nativeMessageID: failure.id,
+            error: failure.error
+        });
     }
     return verified && !other && [...ownedInputs].every(id => deliveredInputs.has(id));
+}
+
+if (profileInspection) {
+    let snapshot;
+    try {
+        snapshot = await inspectProfile();
+    } catch {
+        process.exitCode = 1;
+    } finally {
+        input.close();
+        await shutdownServer().finally(async () => {
+            if (clientDirectory) await rm(clientDirectory, { recursive: true, force: true });
+        });
+    }
+    if (snapshot) emit(snapshot);
+    await new Promise(resolve => process.stdout.write('', resolve));
+    process.exit(process.exitCode ?? 0);
 }
 
 if (promptRuntime) {
@@ -1729,26 +1896,20 @@ try {
     if (!binary.includes('/'))
         binary = execFileSync('/bin/sh', ['-c', 'command -v "$1"', 'sh', binary], { encoding: 'utf8' }).trim();
     binary = resolve(binary);
-    let profile = execFileSync(binary, ['debug', 'paths', 'data'], {
-        env: environment,
-        encoding: 'utf8',
-        timeout: 5000
-    }).trim();
-    if (!isAbsolute(profile)) throw new Error('Invalid OpenCode data directory.');
-    await mkdir(profile, { recursive: true, mode: 0o700 });
-    profileDataDirectory = await realpath(profile);
-    let dedicated = await lstat(join(profile, '.aihelper-prompt-runtime')).catch(error => {
-        if (error.code !== 'ENOENT') throw error;
-        return null;
-    });
-    if (dedicated) {
-        fail('opencode.prompt_runtime_profile', 'A dedicated prompt-only profile cannot run an ordinary turn.', {
-            phase: 'startup'
-        });
+    for (let variable of ['OPENCODE_DB', 'OPENCODE_CONFIG', 'OPENCODE_CONFIG_CONTENT'])
+        if (environment[variable] === '') delete environment[variable];
+    await nativeProfile();
+    if (environment.AIHELPER_OPENCODE_AUTH_UNAVAILABLE === '1') {
+        fail(
+            'opencode.profile_auth_unavailable',
+            'No active credential for the selected provider was confirmed in this profile.',
+            {
+                phase: 'startup'
+            }
+        );
         throw new Error();
     }
-    profileLock = join(profile, '.aihelper-server.lock');
-    await writeFile(profileLock, '', { flag: 'a', mode: 0o600 });
+    delete environment.AIHELPER_OPENCODE_AUTH_UNAVAILABLE;
     clientDirectory = await mkdtemp(join(tmpdir(), 'aihelper-opencode-'));
     environment.XDG_STATE_HOME = join(clientDirectory, 'state');
     let registry = join(environment.XDG_STATE_HOME, 'opencode');

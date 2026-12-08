@@ -3277,8 +3277,8 @@ class Test extends \PHPUnit\Framework\TestCase
 
     function test__opencode_discovers_models_in_the_authentication_profile(): void
     {
-        if (PHP_OS_FAMILY === 'Windows' || trim((string) shell_exec('command -v timeout')) === '') {
-            $this->markTestSkipped('The OpenCode catalog command requires a POSIX shell and timeout.');
+        if (PHP_OS_FAMILY === 'Windows' || trim((string) shell_exec('command -v node && command -v flock')) === '') {
+            $this->markTestSkipped('The native catalog client requires Node and flock.');
         }
         class_exists(aihelper::class);
         $home = sys_get_temp_dir() . '/aihelper-opencode-models-' . bin2hex(random_bytes(8));
@@ -3286,16 +3286,41 @@ class Test extends \PHPUnit\Framework\TestCase
         $cli = $home . '/.opencode/bin/opencode';
         file_put_contents(
             $cli,
-            <<<'SH'
-            #!/bin/sh
-            [ "$*" = 'models --standalone' ] || exit 1
-            [ -f "$XDG_DATA_HOME/opencode/auth.json" ] || exit 1
-            if grep -q 'rotated-profile-key' "$XDG_DATA_HOME/opencode/auth.json"; then
-                printf '%s\n' 'synthetic/hf:sample/rotated'
-                exit 0
-            fi
-            printf '%s\n' 'synthetic/hf:sample/first' 'synthetic/hf:sample/new-model' 'opencode-go/kimi-k3' 'opencode/free'
-            SH
+            <<<'JS'
+            #!/usr/bin/env node
+            let fs = require('node:fs');
+            let http = require('node:http');
+            let data = process.env.XDG_DATA_HOME + '/opencode';
+            let authorization = 'Basic ' + Buffer.from('opencode:' + process.env.OPENCODE_PASSWORD).toString('base64');
+            let args = process.argv.slice(2);
+            if (args[0] === 'debug' && args[1] === 'paths') {
+                console.log(args[2] === 'db' ? data + '/opencode.db' : data);
+            } else if (args[0] === 'serve') {
+                let auth = JSON.parse(fs.readFileSync(data + '/auth.json', 'utf8'));
+                let credentials = Object.entries(auth).map(([integrationID, entry]) => ({
+                    integrationID, active: true, value: { type: 'key', key: entry.key }
+                }));
+                let ids = Object.values(auth).some(entry => entry.key === 'rotated-profile-key')
+                    ? ['synthetic/hf:sample/rotated']
+                    : ['synthetic/hf:sample/first', 'synthetic/hf:sample/new-model', 'opencode-go/kimi-k3', 'opencode/free'];
+                let server = http.createServer((request, response) => {
+                    if (request.headers.authorization !== authorization) return response.writeHead(401).end();
+                    if (request.url === '/api/credential') return response.end(JSON.stringify({ data: credentials }));
+                    if (request.url === '/fixture-models') return response.end(ids.join('\n'));
+                    response.writeHead(404).end();
+                });
+                server.listen(0, '127.0.0.1', () => console.log(JSON.stringify({
+                    url: 'http://127.0.0.1:' + server.address().port
+                })));
+                process.stdin.resume();
+                process.stdin.on('end', () => server.close());
+            } else if (args[0] === 'models' && args[1] === '--server') {
+                fetch(new URL('/fixture-models', args[2]), { headers: { Authorization: authorization } })
+                    .then(response => response.text()).then(text => console.log(text));
+            } else {
+                process.exitCode = 1;
+            }
+            JS
         );
         chmod($cli, 0700);
         $previousHome = getenv('HOME');
