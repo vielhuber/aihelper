@@ -1170,14 +1170,12 @@ async function settlePendingRequests() {
     for (let form of globals?.data ?? []) await cancelForm(form, globals.location);
 }
 
-function ownsNotice(metadata) {
-    if (!metadata) return false;
-    if (typeof metadata.jobID === 'string' && jobs.has(metadata.jobID)) return true;
-    if (typeof metadata.shellID === 'string' && jobs.has(metadata.shellID)) return true;
-    return (
-        typeof metadata.childID === 'string' &&
-        [...jobs.values()].some(job => job.native.childSessionID === metadata.childID)
-    );
+function noticeJob(metadata) {
+    if (!metadata) return;
+    if (typeof metadata.jobID === 'string' && jobs.has(metadata.jobID)) return jobs.get(metadata.jobID);
+    if (typeof metadata.shellID === 'string' && jobs.has(metadata.shellID)) return jobs.get(metadata.shellID);
+    if (typeof metadata.childID === 'string')
+        return [...jobs.values()].find(job => job.native.childSessionID === metadata.childID);
 }
 
 async function handleEvent(event) {
@@ -1245,7 +1243,7 @@ async function handleEvent(event) {
         if (persisted?.type === 'user') delivery.payload = persisted;
         let automation = typeof delivery.payload?.metadata?.automation?.id === 'string';
         let synthetic = item?.type === 'synthetic' || persisted?.type === 'synthetic';
-        let notice = synthetic && ownsNotice(item?.payload?.metadata ?? persisted?.metadata);
+        let notice = synthetic && noticeJob(item?.payload?.metadata ?? persisted?.metadata);
         if (own || notice) {
             if (own) deliveredInputs.add(data.inboxID);
             let resumed = !executionOwned;
@@ -1808,8 +1806,10 @@ async function reconcile() {
             continue;
         }
         if (message.type === 'user' || message.type === 'synthetic') {
-            if (ownedInputs.has(message.id) || (message.type === 'synthetic' && ownsNotice(message.metadata))) {
+            let job = message.type === 'synthetic' ? noticeJob(message.metadata) : undefined;
+            if (ownedInputs.has(message.id) || job) {
                 if (ownedInputs.has(message.id)) deliveredInputs.add(message.id);
+                if (job) job.resultDelivered = true;
                 verified = false;
             } else if (message.type === 'user' && message.metadata?.automation?.id && !verified) {
                 await reportNativeInput({ id: message.id, payload: message, created: message.time?.created });
@@ -2034,7 +2034,7 @@ try {
                 let active = await read('/api/session/active');
                 pendingJobs =
                     nativeJobs?.data.some(job => jobs.has(job.id)) ||
-                    inbox?.data.some(item => item.type === 'synthetic' && ownsNotice(item.payload?.metadata)) ||
+                    inbox?.data.some(item => item.type === 'synthetic' && noticeJob(item.payload?.metadata)) ||
                     (active?.data?.[session] !== undefined && executionOwned);
             }
             if (!pendingSteers && !pendingJobs && outcome) break;
@@ -2089,7 +2089,15 @@ try {
                 });
         }
     }
-    let failure = [...jobs.values()].find(job => job.status !== 'completed');
+    let failure = [...jobs.values()].find(
+        job =>
+            job.status !== 'completed' &&
+            !(
+                verified &&
+                job.resultDelivered &&
+                (job.status === 'error' || (job.status === 'cancelled' && job.cancellation === 'confirmed'))
+            )
+    );
     if (failure && !terminalError && !stopping)
         fail(
             `opencode.background.${failure.status ?? 'lost'}`,
