@@ -6366,7 +6366,7 @@ abstract class aihelper
     {
         $costs = match ($name) {
             'gpt-6.2-sol' => ['input' => 0.000002, 'input_cached' => 0.0000001, 'output' => 0.00001],
-            'gpt-6.2-astra' => ['input' => 0.000008, 'input_cached' => 0.0000004, 'output' => 0.00004],
+            'gpt-6.3-astra', 'gpt-6.2-astra' => ['input' => 0.000008, 'input_cached' => 0.0000004, 'output' => 0.00004],
             default => []
         };
         if ($costs === []) {
@@ -14394,6 +14394,21 @@ class ai_codex extends ai_harness
             'supports_effort' => true,
             'efforts' => ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
             'default' => true
+        ],
+        [
+            'name' => 'gpt-6.3-astra',
+            'context_length' => 272_000,
+            'max_output_tokens' => 128_000,
+            'costs' => ['input' => 0.000_008, 'input_cached' => 0.000_000_4, 'output' => 0.000_04],
+            'supports_temperature' => false,
+            'supports_tools' => true,
+            'supports_text_to_image' => false,
+            'supports_text_to_audio' => false,
+            'supports_image_to_text' => true,
+            'supports_audio_to_text' => false,
+            'supports_effort' => true,
+            'efforts' => ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+            'default' => false
         ],
         [
             'name' => 'gpt-6.2-astra',
