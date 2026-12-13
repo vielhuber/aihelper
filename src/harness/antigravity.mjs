@@ -144,11 +144,16 @@ try {
     }
     emit({ event: 'init', conversation_id: session });
     for await (let line of messages) {
-        let { text } = JSON.parse(line);
+        let { text, steering_id: id } = JSON.parse(line);
+        if (finished) {
+            if (id) emit({ event: 'steering_receipt', id, status: 'not_accepted' });
+            continue;
+        }
         active++;
         request('session/prompt', { sessionId: session, prompt: [{ type: 'text', text }] })
             .then(result => {
-                if (result.stopReason !== 'end_turn') {
+                if (id) emit({ event: 'steering_receipt', id, status: 'accepted' });
+                if (!id && result.stopReason !== 'end_turn') {
                     failure ??= new Error(`Antigravity ACP ended with ${result.stopReason}.`);
                 }
                 if (result.usage) {
@@ -160,7 +165,7 @@ try {
                 }
             })
             .catch(error => {
-                failure ??= error;
+                if (!id) failure ??= error;
             })
             .finally(() => {
                 active--;

@@ -39,6 +39,7 @@ abstract class aihelper
     protected ?\Closure $abort_callback = null;
 
     protected ?\Closure $input_callback = null;
+    protected ?\Closure $steering_receipt_callback = null;
 
     protected bool $aborted = false;
     protected ?string $log = null;
@@ -8639,17 +8640,18 @@ abstract class aihelper
     /**
      * Register a source of follow-up input for a turn that is already running.
      *
-     * The callback is polled while the harness works and returns the next
-     * message to hand over, or null when there is nothing to deliver. Whether a
-     * message reaches the running turn or the next one depends on the harness.
+     * The input callback may return a legacy string or an identified message.
+     * @param (callable(): (string|array{id: string, text: string}|null))|null $input_callback
+     * @param (callable(string, 'accepted'|'not_accepted'|'unconfirmed'): void)|null $receipt_callback
      */
-    public function setInputCallback(?callable $input_callback): static
+    public function setInputCallback(?callable $input_callback, ?callable $receipt_callback = null): static
     {
         $this->input_callback = $input_callback !== null ? \Closure::fromCallable($input_callback) : null;
+        $this->steering_receipt_callback = $receipt_callback !== null ? \Closure::fromCallable($receipt_callback) : null;
         return $this;
     }
 
-    protected function pendingInput(): ?string
+    protected function pendingInput(): string|array|null
     {
         if ($this->input_callback === null) {
             return null;
@@ -8658,6 +8660,15 @@ abstract class aihelper
             $message = ($this->input_callback)();
         } catch (\Throwable) {
             return null;
+        }
+        if (
+            is_array($message) &&
+            is_string($message['id'] ?? null) &&
+            $message['id'] !== '' &&
+            is_string($message['text'] ?? null) &&
+            trim($message['text']) !== ''
+        ) {
+            return $message;
         }
         return is_string($message) && trim($message) !== '' ? $message : null;
     }
@@ -12285,7 +12296,10 @@ abstract class ai_harness extends ai_anthropic
     /** @var array<string, float> */
     protected array $harness_background_tasks = [];
 
-    protected ?string $harness_steer_pending = null;
+    protected string|array|null $harness_steer_pending = null;
+    protected ?string $harness_steer_id = null;
+    protected array $harness_steer_inflight = [];
+    protected bool $harness_accepts_steering = true;
 
     protected ?HarnessStore $harness_store = null;
 
@@ -12311,8 +12325,7 @@ abstract class ai_harness extends ai_anthropic
 
     /**
      * Whether this harness can take a message into the turn that is running.
-     * Only then is the input callback polled at all — a message it hands out
-     * counts as delivered, so it must not be asked for one that would be lost.
+     * Only then is the input callback polled; a transport write is not a receipt.
      */
     protected function harnessSupportsSteering(): bool
     {
@@ -12345,6 +12358,22 @@ abstract class ai_harness extends ai_anthropic
         }
         fwrite($pipes[0], $this->harnessInput($message));
         return true;
+    }
+
+    /**
+     * Settle an identified follow-up at most once.
+     */
+    protected function steeringReceipt(string $id, string $status): void
+    {
+        if (!isset($this->harness_steer_inflight[$id])) {
+            return;
+        }
+        unset($this->harness_steer_inflight[$id]);
+        try {
+            ($this->steering_receipt_callback)?->__invoke($id, $status);
+        } catch (\Throwable) {
+            $this->log($id, 'harness steering receipt callback failed');
+        }
     }
 
     /**
@@ -13124,6 +13153,9 @@ abstract class ai_harness extends ai_anthropic
         $this->harness_turn_complete_at = null;
         $this->harness_background_tasks = [];
         $this->harness_steer_pending = null;
+        $this->harness_steer_id = null;
+        $this->harness_steer_inflight = [];
+        $this->harness_accepts_steering = true;
         $this->harness_stdin_open = true;
         stream_set_blocking($pipes[1], false);
         stream_set_blocking($pipes[2], false);
@@ -13250,13 +13282,29 @@ abstract class ai_harness extends ai_anthropic
                     $this->harness_stdin_open = false;
                     $this->harness_turn_complete_at = microtime(true);
                 }
-                if ($stopDeadline === null && $this->harness_turn_complete !== true && $this->harnessSupportsSteering()) {
-                    if ($this->harness_steer_pending === null) {
-                        $this->harness_steer_pending = $this->pendingInput();
-                    }
-                    if ($this->harness_steer_pending !== null && $this->harnessSteer($pipes, $this->harness_steer_pending)) {
-                        $this->log($this->harness_steer_pending, 'harness steer');
-                        $this->harness_steer_pending = null;
+                if (
+                    $stopDeadline === null &&
+                    !$this->harness_turn_complete &&
+                    $this->harness_accepts_steering &&
+                    $this->harnessSupportsSteering()
+                ) {
+                    $this->harness_steer_pending ??= $this->pendingInput();
+                    $input = $this->harness_steer_pending;
+                    if ($input !== null) {
+                        $this->harness_steer_id = is_array($input) ? $input['id'] : null;
+                        $text = is_array($input) ? $input['text'] : $input;
+                        if ($this->harness_steer_id !== null) {
+                            $this->harness_steer_inflight[$this->harness_steer_id] = true;
+                        }
+                        $sent = $this->harnessSteer($pipes, $text);
+                        if ($sent) {
+                            $this->log($this->harness_steer_id ?? $text, 'harness steer');
+                            $this->harness_steer_pending = null;
+                        }
+                        if (!$sent && $this->harness_steer_id !== null) {
+                            unset($this->harness_steer_inflight[$this->harness_steer_id]);
+                        }
+                        $this->harness_steer_id = null;
                     }
                 }
                 if (
@@ -13465,6 +13513,21 @@ abstract class ai_harness extends ai_anthropic
             }
             $streamCompleted = true;
         } finally {
+            if (is_array($this->harness_steer_pending)) {
+                $id = $this->harness_steer_pending['id'];
+                if (!isset($this->harness_steer_inflight[$id])) {
+                    $this->harness_steer_inflight[$id] = true;
+                    $this->steeringReceipt($id, 'not_accepted');
+                }
+            }
+            if (is_string($this->harness_steer_pending)) {
+                $this->log($this->harness_steer_pending, 'harness steer undelivered');
+            }
+            foreach (array_keys($this->harness_steer_inflight) as $id) {
+                $this->steeringReceipt((string) $id, 'unconfirmed');
+            }
+            $this->harness_steer_pending = null;
+            $this->harness_steer_id = null;
             if (!$streamCompleted) {
                 $this->closeNativeEventProcess($nativeEventProcess, $nativeEventPipes);
                 foreach ($pipes as $pipe) {
@@ -13486,12 +13549,6 @@ abstract class ai_harness extends ai_anthropic
                 fclose($pipes[0]);
             }
             $this->harness_stdin_open = false;
-        }
-        if ($this->harness_steer_pending !== null) {
-            // the turn ended before it could be handed over — say so rather than
-            // let it disappear between two runs
-            $this->log($this->harness_steer_pending, 'harness steer undelivered');
-            $this->harness_steer_pending = null;
         }
         foreach ([1, 2] as $descriptor) {
             if (is_resource($pipes[$descriptor])) {
@@ -13985,6 +14042,9 @@ class ai_claudecode extends ai_harness
             '--output-format',
             'stream-json'
         ];
+        if ($this->steering_receipt_callback !== null) {
+            $args[] = '--replay-user-messages';
+        }
         if ($this->cli_session_id !== null) {
             $args[] = '--resume';
             $args[] = $this->cli_session_id;
@@ -14115,6 +14175,7 @@ class ai_claudecode extends ai_harness
             json_encode(
                 [
                     'type' => 'user',
+                    ...($this->harness_steer_id !== null ? ['uuid' => $this->harness_steer_id] : []),
                     'message' => [
                         'role' => 'user',
                         'content' => [['type' => 'text', 'text' => $prompt]]
@@ -14128,6 +14189,9 @@ class ai_claudecode extends ai_harness
     {
         $type = $event['type'] ?? null;
 
+        if ($type === 'user' && ($event['isReplay'] ?? false) === true && is_string($event['uuid'] ?? null)) {
+            $this->steeringReceipt($event['uuid'], 'accepted');
+        }
         if (
             empty($event['parent_tool_use_id']) &&
             ($type === 'assistant' ||
@@ -14517,6 +14581,7 @@ class ai_codex extends ai_harness
     protected array $app_server_replay = [];
 
     protected array $app_server_usage = [];
+    protected array $app_server_steering_requests = [];
 
     protected array $streamed_items = [];
 
@@ -14762,6 +14827,7 @@ class ai_codex extends ai_harness
     protected function harnessStart(array $pipes, string $prompt): void
     {
         $this->streamed_items = [];
+        $this->app_server_steering_requests = [];
         if (!$this->usesAppServer()) {
             parent::harnessStart($pipes, $prompt);
             return;
@@ -14859,11 +14925,14 @@ class ai_codex extends ai_harness
         if (!is_resource($pipes[0])) {
             return false;
         }
-        $this->appServerSend($pipes, 'turn/steer', [
+        $requestId = $this->appServerSend($pipes, 'turn/steer', [
             'threadId' => $this->app_server_thread_id,
             'expectedTurnId' => $this->app_server_turn_id,
             'input' => [['type' => 'text', 'text' => $message]]
         ]);
+        if ($this->harness_steer_id !== null) {
+            $this->app_server_steering_requests[$requestId] = $this->harness_steer_id;
+        }
         return true;
     }
 
@@ -15298,6 +15367,22 @@ class ai_codex extends ai_harness
 
     protected function handleEvent(array $event, object $result, ?\Closure $emit): void
     {
+        $requestId = $event['id'] ?? null;
+        if (is_int($requestId) && isset($this->app_server_steering_requests[$requestId]) && !isset($event['method'])) {
+            $id = $this->app_server_steering_requests[$requestId];
+            unset($this->app_server_steering_requests[$requestId]);
+            if (($event['result']['turnId'] ?? null) === $this->app_server_turn_id) {
+                $this->steeringReceipt($id, 'accepted');
+                return;
+            }
+            if (
+                ($event['error']['code'] ?? null) === -32_600 &&
+                ($event['error']['message'] ?? null) === 'no active turn to steer'
+            ) {
+                $this->steeringReceipt($id, 'not_accepted');
+            }
+            return;
+        }
         if (isset($event['method'])) {
             $normalized = $this->normalizeAppServerEvent($event);
             if ($normalized === null) {
@@ -16791,7 +16876,10 @@ class ai_opencode extends ai_harness
     protected function harnessInput(string $prompt): string
     {
         $prompt = parent::harnessInput($prompt);
-        return json_encode(['text' => $prompt], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE) . "\n";
+        return json_encode([
+            'text' => $prompt,
+            ...($this->harness_steer_id !== null ? ['steering_id' => $this->harness_steer_id] : [])
+        ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE) . "\n";
     }
 
     protected function buildArgs(): array
@@ -16866,7 +16954,14 @@ class ai_opencode extends ai_harness
             if ($event['state'] === 'prepared') {
                 $this->emitHarnessSession($emit, $event['session_id']);
             }
+            if (in_array($event['state'], ['settled', 'delivered'], strict: true)) {
+                $this->harness_accepts_steering = $event['state'] === 'delivered';
+            }
             $this->emitStreamEvent($event, 'native_context');
+            return;
+        }
+        if ($type === 'steering_receipt') {
+            $this->steeringReceipt($event['id'], $event['status']);
             return;
         }
         if ($type === 'prompt_admitted') {
@@ -17438,7 +17533,10 @@ class ai_antigravity extends ai_harness
     {
         if ($this->harnessSupportsSteering()) {
             return json_encode(
-                ['text' => $this->appendFileNote($prompt)],
+                [
+                    'text' => $this->appendFileNote($prompt),
+                    ...($this->harness_steer_id !== null ? ['steering_id' => $this->harness_steer_id] : [])
+                ],
                 JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE
             ) . "\n";
         }
@@ -17456,6 +17554,10 @@ class ai_antigravity extends ai_harness
     protected function handleEvent(array $event, object $result, ?\Closure $emit): void
     {
         $type = $event['event'] ?? null;
+        if ($type === 'steering_receipt') {
+            $this->steeringReceipt($event['id'], $event['status']);
+            return;
+        }
         if ($type === 'init') {
             if (!empty($event['conversation_id'])) {
                 $sessionId = (string) $event['conversation_id'];

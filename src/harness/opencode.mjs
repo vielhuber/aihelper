@@ -94,6 +94,8 @@ let streamLost = false;
 let recovering = false;
 let submissions = Promise.resolve();
 let waiting = [];
+let steeringInputs = new Map();
+let unverifiedSteers = new Set();
 let ownedInputs = new Set([promptID]);
 let deliveredInputs = new Set();
 let cancelledInputs = new Set();
@@ -120,6 +122,14 @@ function notify() {
 
 function emit(event) {
     process.stdout.write(JSON.stringify(event) + '\n');
+}
+
+function confirmSteering(nativeId) {
+    let id = steeringInputs.get(nativeId);
+    if (!id) return;
+    steeringInputs.delete(nativeId);
+    unverifiedSteers.delete(nativeId);
+    emit({ type: 'steering_receipt', id, status: 'accepted' });
 }
 
 function fail(type, message, fields = {}) {
@@ -1218,6 +1228,7 @@ async function handleEvent(event) {
     if (event.type === 'session.inbox.enqueued') {
         queuedInputs.set(data.inboxID, data.item);
         if (data.inboxID === promptID) admittedPrompt();
+        confirmSteering(data.inboxID);
     }
     if (event.type === 'session.inbox.cancelled') {
         cancelledInputs.add(data.inboxID);
@@ -1246,6 +1257,7 @@ async function handleEvent(event) {
         let notice = synthetic && noticeJob(item?.payload?.metadata ?? persisted?.metadata);
         if (own || notice) {
             if (own) deliveredInputs.add(data.inboxID);
+            if (own) confirmSteering(data.inboxID);
             let resumed = !executionOwned;
             executionOwned = true;
             visible = true;
@@ -1259,7 +1271,7 @@ async function handleEvent(event) {
                 context('delivered', event);
                 for (let delivery of precedingAutomation) await reportNativeInput(delivery);
                 precedingAutomation = [];
-                if (!stopping) for (let text of waiting.splice(0)) steer(text);
+                if (!stopping) for (let input of waiting.splice(0)) steer(input);
             }
         } else if (automation) {
             if (visible) {
@@ -1350,6 +1362,7 @@ async function submit(text, id, delivery, files) {
         );
         if (response.ok && (await response.json()).data?.id === id) {
             if (id === promptID) admittedPrompt();
+            confirmSteering(id);
             return;
         }
     } catch {
@@ -1360,6 +1373,11 @@ async function submit(text, id, delivery, files) {
     let delivered = (await read(`${path}/message/${encodeURIComponent(id)}`).catch(() => null))?.data;
     if (inbox?.data.some(item => item.id === id) || (delivered?.id === id && delivered.type === 'user')) {
         if (id === promptID) admittedPrompt();
+        confirmSteering(id);
+        return;
+    }
+    if (steeringInputs.has(id)) {
+        unverifiedSteers.add(id);
         return;
     }
     if (!stopping)
@@ -1370,17 +1388,20 @@ async function submit(text, id, delivery, files) {
         );
 }
 
-function steer(text) {
+function steer({ text, steering_id: id }) {
     submissions = submissions
         .then(async () => {
-            if (stopping || terminalError) return;
-            if (finished || outcome) {
-                fail('opencode.steering_unsubmitted', 'OpenCode ended before accepting a follow-up.', {
-                    phase: 'steering'
-                });
+            if (finished || outcome || stopping || terminalError) {
+                if (id) emit({ type: 'steering_receipt', id, status: 'not_accepted' });
+                else if (!stopping && !terminalError)
+                    fail('opencode.steering_unsubmitted', 'OpenCode ended before accepting a follow-up.', {
+                        phase: 'steering'
+                    });
                 return;
             }
-            await submit(text, `msg_${randomBytes(13).toString('hex')}`, 'steer');
+            let nativeId = `msg_${randomBytes(13).toString('hex')}`;
+            if (id) steeringInputs.set(nativeId, id);
+            await submit(text, nativeId, 'steer');
         })
         .finally(notify);
 }
@@ -1808,7 +1829,10 @@ async function reconcile() {
         if (message.type === 'user' || message.type === 'synthetic') {
             let job = message.type === 'synthetic' ? noticeJob(message.metadata) : undefined;
             if (ownedInputs.has(message.id) || job) {
-                if (ownedInputs.has(message.id)) deliveredInputs.add(message.id);
+                if (ownedInputs.has(message.id)) {
+                    deliveredInputs.add(message.id);
+                    confirmSteering(message.id);
+                }
                 if (job) job.resultDelivered = true;
                 verified = false;
             } else if (message.type === 'user' && message.metadata?.automation?.id && !verified) {
@@ -1847,7 +1871,7 @@ async function reconcile() {
             error: failure.error
         });
     }
-    return verified && !other && [...ownedInputs].every(id => deliveredInputs.has(id));
+    return verified && !other && [...ownedInputs].every(id => deliveredInputs.has(id) || unverifiedSteers.has(id));
 }
 
 if (profileInspection) {
@@ -1886,9 +1910,9 @@ try {
                 await stop();
                 continue;
             }
-            if (!message.text || stopping) continue;
-            if (promoted) steer(message.text);
-            else waiting.push(message.text);
+            if (!message.text) continue;
+            if (promoted || stopping) steer(message);
+            else waiting.push(message);
         }
         await stop();
     })();
@@ -2018,13 +2042,15 @@ try {
         if (outcome) {
             await submissions;
             await reconcileJobs();
-            if (waiting.length) {
+            if (waiting.some(input => !input.steering_id)) {
                 fail('opencode.steering_unsubmitted', 'OpenCode ended before accepting a follow-up.', {
                     phase: 'steering'
                 });
                 break;
             }
-            let pendingSteers = [...ownedInputs].some(id => !deliveredInputs.has(id) && !cancelledInputs.has(id));
+            let pendingSteers = [...ownedInputs].some(
+                id => !deliveredInputs.has(id) && !cancelledInputs.has(id) && !unverifiedSteers.has(id)
+            );
             let pendingJobs = [...jobs.values()].some(job => !job.status || job.status === 'running');
             if (!pendingSteers && !pendingJobs && background) {
                 let nativeJobs = await read(
@@ -2127,6 +2153,9 @@ try {
         );
     process.exitCode = 1;
 } finally {
+    for (let { steering_id: id } of waiting.splice(0)) {
+        if (id) emit({ type: 'steering_receipt', id, status: 'not_accepted' });
+    }
     let collectHistory = automationHistoryReady && !stopping;
     automationHistoryReady = false;
     events.abort();
