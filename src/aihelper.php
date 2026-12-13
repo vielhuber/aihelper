@@ -16955,7 +16955,7 @@ class ai_opencode extends ai_harness
                 $this->emitHarnessSession($emit, $event['session_id']);
             }
             if (in_array($event['state'], ['settled', 'delivered'], strict: true)) {
-                $this->harness_accepts_steering = $event['state'] === 'delivered';
+                $this->harness_accepts_steering = $event['state'] === 'delivered' && ($event['accepts_steering'] ?? true) === true;
             }
             $this->emitStreamEvent($event, 'native_context');
             return;

@@ -89,6 +89,7 @@ let executionActive = false;
 let precedingAutomation = [];
 let precedingInput = false;
 let executionOwned = false;
+let acceptsSteering = false;
 let outcome;
 let streamLost = false;
 let recovering = false;
@@ -752,6 +753,7 @@ function context(state, event) {
         native_event_id: event?.id,
         native_sequence: event?.durable?.seq,
         input_id: event?.data?.inboxID,
+        accepts_steering: state === 'delivered' || state === 'settled' ? acceptsSteering : undefined,
         outcome: state === 'settled' ? outcome : undefined
     });
 }
@@ -1256,8 +1258,11 @@ async function handleEvent(event) {
         let synthetic = item?.type === 'synthetic' || persisted?.type === 'synthetic';
         let notice = synthetic && noticeJob(item?.payload?.metadata ?? persisted?.metadata);
         if (own || notice) {
-            if (own) deliveredInputs.add(data.inboxID);
-            if (own) confirmSteering(data.inboxID);
+            if (own) {
+                acceptsSteering = true;
+                deliveredInputs.add(data.inboxID);
+                confirmSteering(data.inboxID);
+            }
             let resumed = !executionOwned;
             executionOwned = true;
             visible = true;
@@ -1299,6 +1304,7 @@ async function handleEvent(event) {
         executionActive = false;
         if (executionOwned) {
             outcome = event.type.slice('session.execution.'.length);
+            acceptsSteering = false;
             context('settled', event);
             visible = false;
             executionOwned = false;
@@ -1391,7 +1397,7 @@ async function submit(text, id, delivery, files) {
 function steer({ text, steering_id: id }) {
     submissions = submissions
         .then(async () => {
-            if (finished || outcome || stopping || terminalError) {
+            if (finished || !acceptsSteering || stopping || terminalError) {
                 if (id) emit({ type: 'steering_receipt', id, status: 'not_accepted' });
                 else if (!stopping && !terminalError)
                     fail('opencode.steering_unsubmitted', 'OpenCode ended before accepting a follow-up.', {
