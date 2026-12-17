@@ -1017,10 +1017,10 @@ abstract class aihelper
                 'claude' => '/root/.claude',
                 'antigravity' => '/root'
             };
-        $nativePath = $home . match ($tool) {
-            'codex' => '/auth.json',
-            'claude' => '/.credentials.json',
-            'antigravity' => '/.gemini/antigravity-cli/antigravity-oauth-token'
+        $nativePath = match ($tool) {
+            'codex' => $home . '/auth.json',
+            'claude' => $home . '/.credentials.json',
+            'antigravity' => $this->antigravityAuthFile($home . '/.gemini/antigravity-cli')
         };
         $refreshToken = $auth['claudeAiOauth']['refreshToken'] ??
             $auth['token']['refresh_token'] ?? $auth['tokens']['refresh_token'] ?? $auth['refresh_token'] ?? null;
@@ -1240,6 +1240,29 @@ abstract class aihelper
         $files = $this->name === 'cliproxyapi' ? $proxyFiles : (is_file($nativePath) ? [$nativePath] : []);
 
         return $files ?: $proxyFiles;
+    }
+
+    /**
+     * The CLI selects the unified token by the presence of its empty session marker.
+     */
+    protected function antigravityAuthFile(string $directory): ?string
+    {
+        $legacy = $directory . '/antigravity-oauth-token';
+        $unified = $directory . '/' . HarnessStore::ANTIGRAVITY_UNIFIED;
+        if (!($this instanceof ai_harness) || !$this->isRemote()) {
+            $path = is_file($unified . '-session') ? $unified : $legacy;
+            return is_file($path) ? $path : null;
+        }
+        $output = $this->captureRemoteCommand(
+            'file=' .
+                escapeshellarg($unified) .
+                '; [ -f "$file-session" ] || file=' .
+                escapeshellarg($legacy) .
+                '; if [ -f "$file" ]; then printf %s "$file"; fi',
+            '',
+            'locate Antigravity credentials'
+        );
+        return $output === $unified || $output === $legacy ? $output : null;
     }
 
     protected function getCodexAuthentication(bool $refreshUsage = false): ?array
@@ -1556,11 +1579,10 @@ abstract class aihelper
         }
         if ($tool === 'antigravity') {
             $cliAuthHome = $this->cli_auth_home ?? '';
-            $auth_files = $this->getCliAuthFiles(
-                ($cliAuthHome !== '' ? $cliAuthHome . '/antigravity' : '/root') .
-                    '/.gemini/antigravity-cli/antigravity-oauth-token',
-                'antigravity*.json'
-            );
+            $home = $cliAuthHome !== '' ? $cliAuthHome . '/antigravity' : '/root';
+            $native =
+                $this->name === 'cliproxyapi' ? null : $this->antigravityAuthFile($home . '/.gemini/antigravity-cli');
+            $auth_files = $native === null ? static::getCliProxyAuthFiles('antigravity*.json') : [$native];
             $access_token = null;
             $project = null;
             foreach ($auth_files as $auth_file) {
@@ -11892,7 +11914,14 @@ class ai_cliproxyapi extends ai_openrouter
 
 final class HarnessStore
 {
-    private const CREDENTIAL_FILES = ['auth.json', '.credentials.json', 'antigravity-oauth-token'];
+    public const ANTIGRAVITY_UNIFIED = 'antigravity-oauth-token-unified';
+    private const CREDENTIAL_FILES = [
+        'auth.json',
+        '.credentials.json',
+        'antigravity-oauth-token',
+        self::ANTIGRAVITY_UNIFIED,
+        self::ANTIGRAVITY_UNIFIED . '-session'
+    ];
 
     /** @var array<string, string> */
     private array $links = [];
@@ -11915,6 +11944,11 @@ final class HarnessStore
      */
     public function prepare(array $directories, array $links): void
     {
+        foreach ($links as $link => $target) {
+            if (basename($target) === self::ANTIGRAVITY_UNIFIED) {
+                $links[$link . '-session'] = $target . '-session';
+            }
+        }
         $this->links = array_merge($this->links, $links);
         if ($this->remoteCommand !== null) {
             $paths = implode(' ', array_map('escapeshellarg', $directories));
@@ -17394,8 +17428,9 @@ class ai_antigravity extends ai_harness
             $userHome . '/.gemini/aihelper/' . preg_replace('/[^a-zA-Z0-9_\-]/', '_', (string) $this->session_id);
         $native = ($this->harnessAuthStore('antigravity') ?? $userHome) . '/.gemini/antigravity-cli';
         $links = [];
-        if ($this->isRemote() || is_file($native . '/antigravity-oauth-token')) {
-            $links[$home . '/.gemini/antigravity-cli/antigravity-oauth-token'] = $native . '/antigravity-oauth-token';
+        $path = $this->antigravityAuthFile($native);
+        if ($path !== null) {
+            $links[$home . '/.gemini/antigravity-cli/' . basename($path)] = $path;
         }
         foreach (['.ssh', '.gitconfig'] as $identity) {
             if ($this->isRemote() || file_exists($userHome . '/' . $identity)) {
