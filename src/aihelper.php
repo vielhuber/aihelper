@@ -16476,7 +16476,7 @@ class ai_opencode extends ai_harness
      */
     private function getOpenCodeUsageLimits(string $provider, bool $fresh): array
     {
-        $key = $this->openCodeApiKey($provider);
+        $key = $fresh ? $this->openCodeProfileKey($provider, requireActive: true) : $this->openCodeApiKey($provider);
         if ($key === null) {
             return [];
         }
@@ -16829,9 +16829,17 @@ class ai_opencode extends ai_harness
     }
 
     /**
-     * Read the active provider key without sharing the profile's session database.
+     * Preserve native key selection for profiles without an explicit active marker.
      */
     protected function openCodeApiKey(string $provider): ?string
+    {
+        return $this->openCodeProfileKey($provider, requireActive: false);
+    }
+
+    /**
+     * Require an explicit selection for live quota checks without sharing the profile's session database.
+     */
+    private function openCodeProfileKey(string $provider, bool $requireActive): ?string
     {
         if (!isset(self::PROVIDER_KEY_VARIABLES[$provider])) {
             return null;
@@ -16850,7 +16858,8 @@ class ai_opencode extends ai_harness
                         'find the OpenCode data directory'
                     )
                     : (getenv('XDG_DATA_HOME') ?: $this->userHome() . '/.local/share')) . '/opencode';
-        $query = "SELECT CASE WHEN active = 1 AND json_extract(value, '$.type') = 'key'
+        $selection = $requireActive ? 'active = 1' : '(active = 1 OR active IS NULL)';
+        $query = "SELECT CASE WHEN {$selection} AND json_extract(value, '$.type') = 'key'
                       THEN COALESCE(json_extract(value, '$.key'), '') ELSE '' END AS api_key
                   FROM credential WHERE integration_id = '{$provider}'
                   ORDER BY active DESC, time_created DESC, id DESC LIMIT 1";
