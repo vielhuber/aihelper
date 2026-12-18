@@ -1010,13 +1010,7 @@ abstract class aihelper
         if (!is_array($auth) || $this->name === 'cliproxyapi') {
             return $content;
         }
-        $home = $this->cli_auth_home !== null
-            ? rtrim($this->cli_auth_home, '/') . '/' . $tool
-            : match ($tool) {
-                'codex' => '/root/.codex',
-                'claude' => '/root/.claude',
-                'antigravity' => '/root'
-            };
+        $home = $this->cliUsageHome($tool);
         $nativePath = match ($tool) {
             'codex' => $home . '/auth.json',
             'claude' => $home . '/.credentials.json',
@@ -1102,7 +1096,10 @@ abstract class aihelper
                 'antigravity' => ['env', 'HOME=' . $home, 'agy', 'models']
             };
             if ($remote) {
-                $arguments = [...$this->sshCommand(), implode(' ', array_map('escapeshellarg', $arguments))];
+                $arguments = [
+                    ...$this->sshCommand(),
+                    $this->remoteShell(implode(' ', array_map('escapeshellarg', $arguments)))
+                ];
             }
             $process = proc_open(
                 $arguments,
@@ -1234,8 +1231,23 @@ abstract class aihelper
         return array_values(array_unique($files));
     }
 
+    /**
+     * Resolve the login on the execution host, independently of the session directory.
+     */
+    private function cliUsageHome(string $tool): string
+    {
+        if ($this->cli_auth_home !== null) {
+            return rtrim($this->cli_auth_home, characters: '/') . '/' . $tool;
+        }
+        $home = $this instanceof ai_harness ? rtrim($this->userHome(), characters: '/') : '/root';
+        return $tool === 'antigravity' ? $home : $home . '/.' . $tool;
+    }
+
     protected function getCliAuthFiles(string $nativePath, string $proxyPattern): array
     {
+        if ($this instanceof ai_harness) {
+            return [$nativePath];
+        }
         $proxyFiles = static::getCliProxyAuthFiles($proxyPattern);
         $files = $this->name === 'cliproxyapi' ? $proxyFiles : (is_file($nativePath) ? [$nativePath] : []);
 
@@ -1267,11 +1279,7 @@ abstract class aihelper
 
     protected function getCodexAuthentication(bool $refreshUsage = false): ?array
     {
-        $cliAuthHome = $this->cli_auth_home ?? '';
-        $auth_files = $this->getCliAuthFiles(
-            $cliAuthHome !== '' ? $cliAuthHome . '/codex/auth.json' : '/root/.codex/auth.json',
-            'codex*.json'
-        );
+        $auth_files = $this->getCliAuthFiles($this->cliUsageHome('codex') . '/auth.json', 'codex*.json');
         foreach ($auth_files as $auth_file) {
             $auth_content = $refreshUsage
                 ? $this->readCliUsageAuthFile('codex', $auth_file)
@@ -1296,6 +1304,9 @@ abstract class aihelper
     protected function getCliUsageCacheKey(string $tool): string
     {
         $cliAuthHome = $this->cli_auth_home ?? '';
+        if ($this instanceof ai_harness && $this->isRemote()) {
+            $cliAuthHome = implode("\0", [$this->ssh_host, $this->ssh_port, $this->ssh_user, $cliAuthHome]);
+        }
         return $tool .
             ($this->name === 'cliproxyapi' ? '-cliproxyapi' : '-native') .
             ($cliAuthHome !== '' ? '-' . hash('sha256', $cliAuthHome) : '');
@@ -1578,10 +1589,12 @@ abstract class aihelper
             return $finish($limits);
         }
         if ($tool === 'antigravity') {
-            $cliAuthHome = $this->cli_auth_home ?? '';
-            $home = $cliAuthHome !== '' ? $cliAuthHome . '/antigravity' : '/root';
+            $home = $this->cliUsageHome('antigravity');
             $native =
                 $this->name === 'cliproxyapi' ? null : $this->antigravityAuthFile($home . '/.gemini/antigravity-cli');
+            if ($native === null && $this instanceof ai_harness) {
+                return $finish([]);
+            }
             $auth_files = $native === null ? static::getCliProxyAuthFiles('antigravity*.json') : [$native];
             $access_token = null;
             $project = null;
@@ -1666,11 +1679,7 @@ abstract class aihelper
             return $finish([]);
         }
 
-        $cliAuthHome = $this->cli_auth_home ?? '';
-        $auth_files = $this->getCliAuthFiles(
-            $cliAuthHome !== '' ? $cliAuthHome . '/claude/.credentials.json' : '/root/.claude/.credentials.json',
-            'claude*.json'
-        );
+        $auth_files = $this->getCliAuthFiles($this->cliUsageHome('claude') . '/.credentials.json', 'claude*.json');
         $access_token = null;
         foreach ($auth_files as $auth_file) {
             $auth_content = $this->readCliUsageAuthFile('claude', $auth_file);
@@ -16747,9 +16756,9 @@ class ai_opencode extends ai_harness
                         'find the OpenCode data directory'
                     )
                     : (getenv('XDG_DATA_HOME') ?: $this->userHome() . '/.local/share')) . '/opencode';
-        $query = "SELECT json_extract(value, '$.key') AS api_key FROM credential
-                  WHERE integration_id = '$provider'
-                    AND json_extract(value, '$.type') = 'key'
+        $query = "SELECT CASE WHEN active = 1 AND json_extract(value, '$.type') = 'key'
+                      THEN COALESCE(json_extract(value, '$.key'), '') ELSE '' END AS api_key
+                  FROM credential WHERE integration_id = '{$provider}'
                   ORDER BY active DESC, time_created DESC, id DESC LIMIT 1";
         $key = null;
         if ($this->isRemote()) {
@@ -16771,8 +16780,8 @@ class ai_opencode extends ai_harness
             } catch (\PDOException) {
             }
         }
-        if (is_string($key) && trim($key) !== '') {
-            return $key;
+        if (is_string($key)) {
+            return trim($key) === '' ? null : $key;
         }
         $auth = $this->readCliAuthFile($base . '/auth.json');
         $key = $auth !== null ? json_decode($auth, true)[$provider]['key'] ?? null : null;
