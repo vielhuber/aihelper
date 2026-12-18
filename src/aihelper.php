@@ -17082,28 +17082,22 @@ class ai_opencode extends ai_harness
             $part = $event['part'];
             $id = $part['id'] ?? $this->stream_reasoning_id ?? 'reasoning-' . bin2hex(random_bytes(8));
             $text = (string) ($part['text'] ?? '');
-            if (($turn->reasoning_parts[$id] ?? 0) === -1 || $text === '') {
+            $bytes = $turn->reasoning_parts[$id] ?? 0;
+            if ($bytes === -1 || $text === '') {
                 return;
             }
             $this->stream_text_id = null;
             if (!isset($part['time']['end'])) {
-                $bytes = ($turn->reasoning_parts[$id] ?? 0) + strlen($text);
-                if ($bytes > self::REASONING_PREVIEW_BYTES) {
-                    $this->handleEvent([
-                        'type' => 'error',
-                        'phase' => 'reasoning',
-                        'error' => [
-                            'type' => 'opencode.reasoning_limit',
-                            'message' => 'OpenCode live reasoning exceeds the stream limit.'
-                        ]
-                    ], $result, $emit);
-                    $turn->stop_requested = true;
-                    $turn->reasoning_parts[$id] = -1;
+                $remaining = self::REASONING_PREVIEW_BYTES - $bytes;
+                if ($remaining <= 0) {
                     return;
                 }
-                $turn->reasoning_parts[$id] = $bytes;
+                $turn->reasoning_parts[$id] = $bytes + strlen($text);
                 $this->stream_reasoning_id = $id;
-                $this->emitReasoningEvent(['type' => 'reasoning.delta', 'id' => $id, 'delta' => $text]);
+                $delta = mb_strcut($text, start: 0, length: $remaining, encoding: 'UTF-8');
+                if ($delta !== '') {
+                    $this->emitReasoningEvent(['type' => 'reasoning.delta', 'id' => $id, 'delta' => $delta]);
+                }
                 return;
             }
             $turn->reasoning_parts[$id] = -1;
