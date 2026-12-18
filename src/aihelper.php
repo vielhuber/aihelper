@@ -1457,14 +1457,25 @@ abstract class aihelper
         ];
     }
 
-    public function getCliUsageLimits(): ?array
+    /**
+     * A resume decision must not use a previous reading when the provider is unavailable.
+     */
+    public function getCliUsageLimits(bool $fresh = false): ?array
     {
         $tool = $this->getCliUsageTool();
         if ($tool === null) {
             return null;
         }
+        if (
+            $fresh &&
+            $this instanceof ai_claudecode &&
+            (trim((string) $this->api_key) !== '' || trim((string) $this->url) !== '')
+        ) {
+            return null;
+        }
         $cacheKey = $this->getCliUsageCacheKey($tool);
         if (
+            !$fresh &&
             isset(self::$cli_usage_limits_cache[$cacheKey]) &&
             time() - self::$cli_usage_limits_cache[$cacheKey]['time'] < 60
         ) {
@@ -1481,7 +1492,10 @@ abstract class aihelper
             '-' .
             (function_exists('posix_geteuid') ? posix_geteuid() : getmyuid()) .
             '.json';
-        $raw = is_file($cache_file) ? json_decode((string) file_get_contents($cache_file), true) : null;
+        $raw =
+            !$fresh && is_file($cache_file)
+                ? json_decode((string) file_get_contents($cache_file), associative: true)
+                : null;
         $raw = is_array($raw) ? $raw : null;
         $last_good = $raw !== null && !empty($raw['limits']) ? $raw['limits'] : null;
         // a good result stays fresh for 2 min; a failed attempt only backs off 20 s so the panel
@@ -1502,7 +1516,16 @@ abstract class aihelper
                 return $last_good;
             }
         }
-        $finish = function (array $limits) use ($cacheKey, $cache_file, $last_good, $last_success): ?array {
+        $finish = static function (array $limits) use (
+            $fresh,
+            $cacheKey,
+            $cache_file,
+            $last_good,
+            $last_success
+        ): ?array {
+            if ($fresh) {
+                return $limits ?: null;
+            }
             $success = !empty($limits);
             $store = $success ? $limits : $last_good;
             file_put_contents(
@@ -1531,9 +1554,14 @@ abstract class aihelper
                     'User-Agent' => 'codex-cli',
                     'Accept' => 'application/json'
                 ],
-                timeout: 15
+                timeout: 15,
+                follow_redirects: false,
+                ssl_verify: true
             );
-            $payload = $response?->result ?? null;
+            $payload = ($response->status ?? null) === 200 ? $response->result : null;
+            if ($fresh && !is_object($payload->rate_limit ?? null)) {
+                return null;
+            }
             $rate_limits = [['rate_limit' => $payload?->rate_limit ?? null, 'scope' => null]];
             if (is_object($payload?->code_review_rate_limit ?? null)) {
                 $rate_limits[] = ['rate_limit' => $payload->code_review_rate_limit, 'scope' => 'Code review'];
@@ -1552,6 +1580,16 @@ abstract class aihelper
                 if (!is_object($rate_limit['rate_limit'])) {
                     continue;
                 }
+                $meter = $rate_limit['rate_limit'];
+                $blocked = $fresh && (($meter->allowed ?? true) === false || ($meter->limit_reached ?? false) === true);
+                if (
+                    $fresh &&
+                    $rate_limit['scope'] === null &&
+                    !isset($meter->primary_window) &&
+                    !isset($meter->secondary_window)
+                ) {
+                    return null;
+                }
                 foreach (
                     [
                         ['window' => $rate_limit['rate_limit']->primary_window ?? null, 'fallback_type' => '5-hour'],
@@ -1560,6 +1598,15 @@ abstract class aihelper
                     as $window_data
                 ) {
                     $window = $window_data['window'];
+                    if (
+                        $fresh &&
+                        $window !== null &&
+                        (!is_numeric($window->used_percent ?? null) ||
+                            $window->used_percent < 0 ||
+                            !is_numeric($window->reset_at ?? null))
+                    ) {
+                        return null;
+                    }
                     if (!is_object($window) || !is_numeric($window->used_percent ?? null)) {
                         continue;
                     }
@@ -1579,7 +1626,10 @@ abstract class aihelper
                     $limits[] = [
                         'type' => $type,
                         'scope' => $rate_limit['scope'],
-                        'percent used' => (int) round(max(0, min(100, (float) $window->used_percent))),
+                        'percent used' => $fresh
+                            ? (float) $window->used_percent
+                            : (int) round(max(0, min(100, (float) $window->used_percent))),
+                        ...$blocked ? ['blocked' => true] : [],
                         'resets_at' => is_numeric($window->reset_at ?? null)
                             ? date(\DateTimeInterface::ATOM, (int) $window->reset_at)
                             : null
@@ -1630,9 +1680,14 @@ abstract class aihelper
                     data: json_encode(['metadata' => ['ideType' => 'ANTIGRAVITY']]),
                     method: 'POST',
                     headers: $headers,
-                    timeout: 15
+                    timeout: 15,
+                    follow_redirects: false,
+                    ssl_verify: true
                 );
-                $project = $project_response?->result?->cloudaicompanionProject ?? null;
+                $project =
+                    ($project_response->status ?? null) === 200
+                        ? $project_response->result->cloudaicompanionProject ?? null
+                        : null;
             }
             if (($project ?? '') === '') {
                 return $finish([]);
@@ -1642,18 +1697,30 @@ abstract class aihelper
                 data: json_encode(['project' => $project]),
                 method: 'POST',
                 headers: $headers,
-                timeout: 15
+                timeout: 15,
+                follow_redirects: false,
+                ssl_verify: true
             );
-            $models = $response?->result?->models ?? null;
+            $models = ($response->status ?? null) === 200 ? $response->result->models ?? null : null;
             if (!is_object($models)) {
                 return $finish([]);
+            }
+            if ($fresh && $this instanceof ai_antigravity) {
+                $id = (string) $this->model;
+                $models = [
+                    $id =>
+                        $models->{$id . '-' . $this->antigravityEffort()} ??
+                        ($models->{$id} ?? ($models->{$id . '-tiered'} ?? null))
+                ];
             }
             foreach ($models as $modelId => $model) {
                 $quota = $model->quotaInfo ?? null;
                 if (
-                    !str_starts_with((string) $modelId, 'gemini-') ||
+                    (!$fresh && !str_starts_with($modelId, 'gemini-')) ||
                     !is_object($quota) ||
-                    !is_numeric($quota->remainingFraction ?? null)
+                    !is_numeric($quota->remainingFraction ?? null) ||
+                    $quota->remainingFraction < 0 ||
+                    $quota->remainingFraction > 1
                 ) {
                     continue;
                 }
@@ -1666,12 +1733,16 @@ abstract class aihelper
                     } catch (\Exception) {
                     }
                 }
-                // Gemini models share one weekly quota.
+                if ($fresh && $resets_at === null) {
+                    return null;
+                }
                 return $finish([
                     [
                         'type' => 'weekly',
                         'scope' => null,
-                        'percent used' => (int) round(100 - max(0, min(1, (float) $quota->remainingFraction)) * 100),
+                        'percent used' => $fresh
+                            ? 100 - $quota->remainingFraction * 100
+                            : (int) round(100 - $quota->remainingFraction * 100),
                         'resets_at' => $resets_at
                     ]
                 ]);
@@ -1721,15 +1792,25 @@ abstract class aihelper
                 'User-Agent' => 'claude-cli',
                 'Accept' => 'application/json'
             ],
-            timeout: 15
+            timeout: 15,
+            follow_redirects: false,
+            ssl_verify: true
         );
-        $payload = $response?->result ?? null;
+        $payload = ($response->status ?? null) === 200 ? $response->result : null;
         if (is_object($payload)) {
             // Current responses expose general windows twice and scoped limits only in `limits`.
             $used_limits = [];
             foreach (get_object_vars($payload) as $window_name => $window) {
                 if (!preg_match('/^(five_hour|seven_day)(?:_(.+))?$/', $window_name, $window_matches)) {
                     continue;
+                }
+                if (
+                    $fresh &&
+                    $window !== null &&
+                    !isset($window_matches[2]) &&
+                    (!is_numeric($window->utilization ?? null) || $window->utilization < 0)
+                ) {
+                    return null;
                 }
                 if (!is_object($window) || !is_numeric($window->utilization ?? null)) {
                     continue;
@@ -1741,14 +1822,16 @@ abstract class aihelper
                 $limits[] = [
                     'type' => $type,
                     'scope' => $scope,
-                    'percent used' => (int) round(max(0, min(100, (float) $window->utilization))),
+                    'percent used' => $fresh
+                        ? (float) $window->utilization
+                        : (int) round(max(0, min(100, (float) $window->utilization))),
                     'resets_at' => $format_reset($window->resets_at ?? null)
                 ];
                 $used_limits[$type . '|' . strtolower((string) $scope)] = true;
             }
             if (is_array($payload->limits ?? null)) {
                 foreach ($payload->limits as $limit) {
-                    if (!is_object($limit) || !is_numeric($limit->percent ?? null)) {
+                    if (!is_object($limit)) {
                         continue;
                     }
                     $group = (string) ($limit->group ?? '');
@@ -1776,13 +1859,18 @@ abstract class aihelper
                     }
                     $scope = ($scope ?? '') !== '' ? $scope : null;
                     $limit_key = $type . '|' . strtolower((string) $scope);
-                    if (isset($used_limits[$limit_key])) {
+                    if ($fresh && (!is_numeric($limit->percent ?? null) || $limit->percent < 0)) {
+                        return null;
+                    }
+                    if (isset($used_limits[$limit_key]) || !is_numeric($limit->percent ?? null)) {
                         continue;
                     }
                     $limits[] = [
                         'type' => $type,
                         'scope' => $scope,
-                        'percent used' => (int) round(max(0, min(100, (float) $limit->percent))),
+                        'percent used' => $fresh
+                            ? (float) $limit->percent
+                            : (int) round(max(0, min(100, (float) $limit->percent))),
                         'resets_at' => $format_reset($limit->resets_at ?? null)
                     ];
                     $used_limits[$limit_key] = true;
@@ -16357,13 +16445,19 @@ class ai_opencode extends ai_harness
         return array_values($models);
     }
 
-    public function getCliUsageLimits(): ?array
+    /**
+     * Only the selected provider can authorize resuming its own turn.
+     */
+    public function getCliUsageLimits(bool $fresh = false): ?array
     {
         $limits = [];
         $failure = null;
         foreach (['opencode-go', 'synthetic'] as $provider) {
+            if ($fresh && !str_starts_with((string) $this->model, $provider . '/')) {
+                continue;
+            }
             try {
-                foreach ($this->getOpenCodeUsageLimits($provider) as $limit) {
+                foreach ($this->getOpenCodeUsageLimits($provider, $fresh) as $limit) {
                     $limits[] = ['provider' => $provider, ...$limit];
                 }
             } catch (\RuntimeException $exception) {
@@ -16380,7 +16474,7 @@ class ai_opencode extends ai_harness
     /**
      * Keep subscription limits and local Go usage statistics scoped to their respective provider.
      */
-    private function getOpenCodeUsageLimits(string $provider): array
+    private function getOpenCodeUsageLimits(string $provider, bool $fresh): array
     {
         $key = $this->openCodeApiKey($provider);
         if ($key === null) {
@@ -16454,7 +16548,7 @@ class ai_opencode extends ai_harness
             'weekly' => ['from' => $now - 7 * 24 * 60 * 60, 'limit_usd' => 20.0],
             'monthly' => ['from' => $now - 30 * 24 * 60 * 60, 'limit_usd' => 60.0]
         ];
-        $messages = $this->readOpenCodeUsageMessages($limits['monthly']['from'] * 1000);
+        $messages = $fresh ? null : $this->readOpenCodeUsageMessages($limits['monthly']['from'] * 1000);
         $serverLimits = $this->fetchOpenCodeServerLimits($key);
         if ($messages === [] && $serverLimits === []) {
             return [];
@@ -17497,17 +17591,26 @@ class ai_antigravity extends ai_harness
         return $this->input_callback !== null;
     }
 
+    /**
+     * Match the quota bucket to the effort actually supported by this model.
+     */
+    protected function antigravityEffort(): string
+    {
+        $efforts = array_column($this->models, 'efforts', 'name')[$this->model] ?? [];
+        $rank = array_flip($this->getEffortValues());
+        $effort = $efforts[0] ?? '';
+        foreach ($efforts as $candidate) {
+            if ($rank[$candidate] <= ($rank[$this->effort ?? ''] ?? PHP_INT_MAX)) {
+                $effort = $candidate;
+            }
+        }
+        return $effort;
+    }
+
     protected function buildArgs(): array
     {
+        $effort = $this->antigravityEffort();
         if ($this->harnessSupportsSteering()) {
-            $efforts = array_column($this->models, 'efforts', 'name')[$this->model] ?? [];
-            $effort = '';
-            $rank = array_flip($this->getEffortValues());
-            foreach ($efforts as $candidate) {
-                if ($rank[$candidate] <= ($rank[$this->effort ?? ''] ?? PHP_INT_MAX)) {
-                    $effort = $candidate;
-                }
-            }
             return [
                 'HOME=' . $this->antigravityHome(),
                 'node',
@@ -17539,16 +17642,7 @@ class ai_antigravity extends ai_harness
             $args[] = '--model';
             $args[] = $this->model;
         }
-        // agy rejects a base model without --effort; a level the model lacks takes the next lower one
-        $efforts = array_column($this->models, 'efforts', 'name')[$this->model] ?? [];
-        if ($efforts !== []) {
-            $rank = array_flip($this->getEffortValues());
-            $effort = $efforts[0];
-            foreach ($efforts as $candidate) {
-                if ($rank[$candidate] <= ($rank[$this->effort ?? ''] ?? PHP_INT_MAX)) {
-                    $effort = $candidate;
-                }
-            }
+        if ($effort !== '') {
             $args[] = '--effort';
             $args[] = $effort;
         }
