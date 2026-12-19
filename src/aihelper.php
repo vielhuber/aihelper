@@ -1034,12 +1034,24 @@ abstract class aihelper
         if ($expiresAt === false || $expiresAt > time() + 60) {
             return $content;
         }
+        $this->probeCliProfile($tool, $home, $nativePath);
+        return $this->readCliAuthFile($path);
+    }
+
+    /**
+     * Isolate native login refreshes and only expose a completed Antigravity listing.
+     */
+    protected function probeCliProfile(string $tool, string $home, ?string $nativePath): ?string
+    {
+        if ($nativePath === null) {
+            return null;
+        }
         $remote = $this instanceof ai_harness && $this->isRemote();
         $lockScript =
             'umask 077; locks="${TMPDIR:-/tmp}/aihelper-refresh-$(id -u)"; ' .
             'mkdir -p "$locks" && [ ! -L "$locks" ] && [ -O "$locks" ] && chmod 700 "$locks" || exit 1; ' .
             'exec 9>"$locks/' .
-            hash('sha256', $path) .
+            hash('sha256', $nativePath) .
             '.lock"; ' .
             'flock -w 20 9 || exit 1; printf "ready\n"; read -r release';
         $lockCommand = $remote ? [...$this->sshCommand(), $lockScript] : ['bash', '-c', $lockScript];
@@ -1049,7 +1061,7 @@ abstract class aihelper
             $lockPipes
         );
         if (!is_resource($lockProcess)) {
-            return $content;
+            return null;
         }
         $temporaryHome = ($remote ? '/tmp' : sys_get_temp_dir()) . '/aihelper-usage-' . bin2hex(random_bytes(16));
         $temporaryPath = $temporaryHome . substr($nativePath, strlen($home));
@@ -1066,7 +1078,7 @@ abstract class aihelper
         try {
             stream_set_timeout($lockPipes[1], seconds: 25);
             if (trim((string) fgets($lockPipes[1])) !== 'ready') {
-                return $content;
+                return null;
             }
             $temporaryCreated = true;
             $store->prepare([dirname($temporaryPath)], [$temporaryPath => $nativePath]);
@@ -1101,6 +1113,9 @@ abstract class aihelper
                     $this->remoteShell(implode(' ', array_map('escapeshellarg', $arguments)))
                 ];
             }
+            if (!$remote && $tool === 'antigravity' && $this instanceof ai_harness) {
+                $arguments = ['sh', '-c', $this->shellPrelude() . 'exec "$@"', 'sh', ...$arguments];
+            }
             $process = proc_open(
                 $arguments,
                 [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['file', '/dev/null', 'w']],
@@ -1108,7 +1123,7 @@ abstract class aihelper
                 sys_get_temp_dir()
             );
             if (!is_resource($process)) {
-                return $content;
+                return null;
             }
             try {
                 stream_set_blocking($pipes[1], false);
@@ -1129,8 +1144,10 @@ abstract class aihelper
                 $deadline = microtime(true) + 20;
                 while (microtime(true) < $deadline) {
                     $chunk = fread($pipes[1], 65536);
+                    if ($tool !== 'claude' && $chunk !== false) {
+                        $buffer .= $chunk;
+                    }
                     if ($tool === 'codex') {
-                        $buffer .= $chunk === false ? '' : $chunk;
                         while (($position = strpos($buffer, "\n")) !== false) {
                             $event = json_decode(substr($buffer, 0, $position), true);
                             $buffer = substr($buffer, $position + 1);
@@ -1146,7 +1163,11 @@ abstract class aihelper
                             }
                         }
                     }
-                    if (!proc_get_status($process)['running']) {
+                    $status = proc_get_status($process);
+                    if (!$status['running']) {
+                        if ($tool === 'antigravity' && $status['exitcode'] === 0) {
+                            return $buffer . stream_get_contents($pipes[1]);
+                        }
                         break;
                     }
                     usleep(20000);
@@ -1191,7 +1212,7 @@ abstract class aihelper
                 }
             }
         }
-        return $this->readCliAuthFile($path);
+        return null;
     }
 
     protected static function getCliProxyDirs(): array
@@ -15833,8 +15854,37 @@ class ai_codex extends ai_harness
     }
 }
 
+trait ProfileModelCatalog
+{
+    /**
+     * Only the active CLI profile determines which models can be selected.
+     */
+    public function fetchModels(): array
+    {
+        return $this->normalizeAndEnrichModels($this->fetchModelsFromProvider());
+    }
+
+    /**
+     * Rebind the catalog without replacing a model explicitly selected by the caller.
+     */
+    public function setCliStorage(?string $cli_session_home, ?string $cli_auth_home): static
+    {
+        $previous = $this->cli_auth_home;
+        parent::setCliStorage($cli_session_home, $cli_auth_home);
+        if ($this->session_id !== null && $this->cli_auth_home !== $previous) {
+            $this->models = $this->fetchModels();
+            if ($this->uses_default_model) {
+                $this->model = $this->getDefaultModel();
+            }
+        }
+        return $this;
+    }
+}
+
 class ai_opencode extends ai_harness
 {
+    use ProfileModelCatalog;
+
     private const REASONING_PREVIEW_BYTES = 32_768;
 
     private const PROVIDER_KEY_VARIABLES = [
@@ -16316,24 +16366,6 @@ class ai_opencode extends ai_harness
     protected function harnessUpdate(): ?array
     {
         return ['package' => '@opencode/cli', 'command' => 'opencode upgrade'];
-    }
-
-    public function fetchModels(): array
-    {
-        return $this->normalizeAndEnrichModels($this->fetchModelsFromProvider());
-    }
-
-    public function setCliStorage(?string $cli_session_home, ?string $cli_auth_home): static
-    {
-        $previous = $this->cli_auth_home;
-        parent::setCliStorage($cli_session_home, $cli_auth_home);
-        if ($this->session_id !== null && $this->cli_auth_home !== $previous) {
-            $this->models = $this->fetchModels();
-            if ($this->uses_default_model) {
-                $this->model = $this->getDefaultModel();
-            }
-        }
-        return $this;
     }
 
     public function fetchModelsFromProvider(): array
@@ -17369,6 +17401,8 @@ class ai_opencode extends ai_harness
 
 class ai_antigravity extends ai_harness
 {
+    use ProfileModelCatalog;
+
     /**
      * Map Antigravity session and turn events without exposing the step bookkeeping.
      */
@@ -17430,81 +17464,59 @@ class ai_antigravity extends ai_harness
     /** @var array<string, int> */
     protected array $turn_usage = [];
 
-    // the subscription bills the calls, so there is no token price to show
-    public array $models = [
-        [
-            'name' => 'gemini-3.8-flash',
-            'context_length' => 1048576,
-            'max_output_tokens' => 65536,
-            'costs' => ['input' => 0, 'input_cached' => 0, 'output' => 0],
-            'supports_temperature' => false,
-            'supports_tools' => true,
-            'supports_text_to_image' => false,
-            'supports_text_to_audio' => false,
-            'supports_image_to_text' => true,
-            'supports_audio_to_text' => false,
-            'supports_effort' => true,
-            'efforts' => ['low', 'medium', 'high'],
-            'default' => true
-        ],
-        [
-            'name' => 'gemini-3.1-pro',
-            'context_length' => 1048576,
-            'max_output_tokens' => 65536,
-            'costs' => ['input' => 0, 'input_cached' => 0, 'output' => 0],
-            'supports_temperature' => false,
-            'supports_tools' => true,
-            'supports_text_to_image' => false,
-            'supports_text_to_audio' => false,
-            'supports_image_to_text' => true,
-            'supports_audio_to_text' => false,
-            'supports_effort' => true,
-            'efforts' => ['low', 'high'],
-            'default' => false
-        ],
-        [
-            'name' => 'claude-sonnet-4-6',
-            'context_length' => 200000,
-            'max_output_tokens' => 64000,
-            'costs' => ['input' => 0, 'input_cached' => 0, 'output' => 0],
-            'supports_temperature' => false,
-            'supports_tools' => true,
-            'supports_text_to_image' => false,
-            'supports_text_to_audio' => false,
-            'supports_image_to_text' => true,
-            'supports_audio_to_text' => false,
-            'supports_effort' => false,
-            'default' => false
-        ],
-        [
-            'name' => 'claude-opus-4-6-thinking',
-            'context_length' => 200000,
-            'max_output_tokens' => 64000,
-            'costs' => ['input' => 0, 'input_cached' => 0, 'output' => 0],
-            'supports_temperature' => false,
-            'supports_tools' => true,
-            'supports_text_to_image' => false,
-            'supports_text_to_audio' => false,
-            'supports_image_to_text' => true,
-            'supports_audio_to_text' => false,
-            'supports_effort' => false,
-            'default' => false
-        ],
-        [
-            'name' => 'gpt-oss-120b-medium',
-            'context_length' => 131072,
-            'max_output_tokens' => 32768,
-            'costs' => ['input' => 0, 'input_cached' => 0, 'output' => 0],
-            'supports_temperature' => false,
-            'supports_tools' => true,
-            'supports_text_to_image' => false,
-            'supports_text_to_audio' => false,
-            'supports_image_to_text' => false,
-            'supports_audio_to_text' => false,
-            'supports_effort' => false,
-            'default' => false
-        ]
-    ];
+    /**
+     * Group native effort variants without truncating model IDs that happen to end in a level.
+     */
+    public function fetchModelsFromProvider(): array
+    {
+        $home = $this->harnessAuthStore('antigravity') ?? $this->userHome();
+        $listing = $this->probeCliProfile(
+            'antigravity',
+            $home,
+            $this->antigravityAuthFile($home . '/.gemini/antigravity-cli')
+        );
+        $levels = $this->getEffortValues();
+        $variants = [];
+        foreach (explode("\n", (string) $listing) as $line) {
+            if (preg_match('/^([a-zA-Z0-9][a-zA-Z0-9._:\/-]*)\t(.+)$/', trim($line), $match) !== 1) {
+                continue;
+            }
+            [, $id, $label] = $match;
+            if (
+                preg_match('/^(.+)-([a-z]+)$/', $id, $variant) === 1 &&
+                in_array($variant[2], $levels, strict: true) &&
+                str_ends_with(strtolower($label), '(' . $variant[2] . ')')
+            ) {
+                $variants[$variant[1]][$variant[2]] = true;
+                continue;
+            }
+            $variants[$id] ??= [];
+        }
+
+        $models = [];
+        foreach ($variants as $id => $available) {
+            $efforts = array_values(array_intersect($levels, array_keys($available)));
+            $id = (string) $id;
+            $gemini = str_starts_with($id, 'gemini-');
+            $claude = str_starts_with($id, 'claude-');
+            $models[] =
+                [
+                    'name' => $id,
+                    'default' => $models === [],
+                    'supports_temperature' => false,
+                    'supports_image_to_text' => $gemini || $claude,
+                    'supports_effort' => $efforts !== [],
+                    'efforts' => $efforts
+                ] +
+                match (true) {
+                    $gemini => ['context_length' => 1_048_576, 'max_output_tokens' => 65_536],
+                    $claude => ['context_length' => 200_000, 'max_output_tokens' => 64_000],
+                    str_starts_with($id, 'gpt-oss-') => ['context_length' => 131_072, 'max_output_tokens' => 32_768],
+                    default => []
+                };
+        }
+        return $models;
+    }
 
     protected function binaryName(): string
     {

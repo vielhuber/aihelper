@@ -2681,7 +2681,20 @@ class Test extends \PHPUnit\Framework\TestCase
             ],
             'claudecode' => ['low', 'medium', 'high', 'xhigh', 'max']
         ];
-        $antigravity = array_column(aihelper::create(provider: 'antigravity')->models, 'efforts', 'name');
+        $fixture = new class extends \vielhuber\aihelper\ai_antigravity {
+            protected function probeCliProfile(string $tool, string $home, ?string $nativePath): ?string
+            {
+                return implode("\n", [
+                    "gemini-3.8-flash-high\tGemini Flash (High)",
+                    "gemini-3.8-flash-medium\tGemini Flash (Medium)",
+                    "gemini-3.8-flash-low\tGemini Flash (Low)",
+                    "gemini-3.1-pro-high\tGemini Pro (High)",
+                    "gemini-3.1-pro-low\tGemini Pro (Low)",
+                    "claude-sonnet-4-6\tClaude Sonnet 4.6"
+                ]);
+            }
+        };
+        $antigravity = array_column($fixture->models, 'efforts', 'name');
         $this->assertSame(['low', 'medium', 'high'], $antigravity['gemini-3.8-flash']);
         $this->assertSame(['low', 'high'], $antigravity['gemini-3.1-pro']);
         $this->assertArrayNotHasKey('gemini-3.8-flash-high', $antigravity);
@@ -2716,12 +2729,7 @@ class Test extends \PHPUnit\Framework\TestCase
             ]
             as [$model, $effort, $expected]
         ) {
-            $antigravity = aihelper::create(
-                provider: 'antigravity',
-                model: $model,
-                effort: $effort,
-                cli_session_home: $antigravityHome
-            );
+            $antigravity = new $fixture(model: $model, effort: $effort, cli_session_home: $antigravityHome);
             $args = (new \ReflectionMethod(\vielhuber\aihelper\ai_antigravity::class, 'buildArgs'))->invoke($antigravity);
             $position = array_search('--effort', $args, true);
             $this->assertSame($expected, $position === false ? null : $args[$position + 1], $model . ' ' . $effort);
