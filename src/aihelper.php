@@ -1039,7 +1039,7 @@ abstract class aihelper
     }
 
     /**
-     * Isolate native login refreshes and only expose a completed Antigravity listing.
+     * Isolate native login refreshes and only expose completed Antigravity responses.
      */
     protected function probeCliProfile(string $tool, string $home, ?string $nativePath): ?string
     {
@@ -1047,6 +1047,7 @@ abstract class aihelper
             return null;
         }
         $remote = $this instanceof ai_harness && $this->isRemote();
+        $antigravity = in_array($tool, ['antigravity', 'antigravity-usage'], strict: true);
         $lockScript =
             'umask 077; locks="${TMPDIR:-/tmp}/aihelper-refresh-$(id -u)"; ' .
             'mkdir -p "$locks" && [ ! -L "$locks" ] && [ -O "$locks" ] && chmod 700 "$locks" || exit 1; ' .
@@ -1105,7 +1106,8 @@ abstract class aihelper
                     '--mcp-config',
                     '{"mcpServers":{}}'
                 ],
-                'antigravity' => ['env', 'HOME=' . $home, 'agy', 'models']
+                'antigravity' => ['env', 'HOME=' . $home, 'agy', 'models'],
+                'antigravity-usage' => ['env', 'HOME=' . $home, 'agy', 'usage', '--json']
             };
             if ($remote) {
                 $arguments = [
@@ -1113,7 +1115,7 @@ abstract class aihelper
                     $this->remoteShell(implode(' ', array_map('escapeshellarg', $arguments)))
                 ];
             }
-            if (!$remote && $tool === 'antigravity' && $this instanceof ai_harness) {
+            if (!$remote && $antigravity && $this instanceof ai_harness) {
                 $arguments = ['sh', '-c', $this->shellPrelude() . 'exec "$@"', 'sh', ...$arguments];
             }
             $process = proc_open(
@@ -1165,7 +1167,7 @@ abstract class aihelper
                     }
                     $status = proc_get_status($process);
                     if (!$status['running']) {
-                        if ($tool === 'antigravity' && $status['exitcode'] === 0) {
+                        if ($antigravity && $status['exitcode'] === 0) {
                             return $buffer . stream_get_contents($pipes[1]);
                         }
                         break;
@@ -17464,17 +17466,29 @@ class ai_antigravity extends ai_harness
     /** @var array<string, int> */
     protected array $turn_usage = [];
 
+    /** @var array<string, string> */
+    private array $modelLabels = [];
+
+    /**
+     * Read models and quota groups from the same login, never the chat's session directory.
+     */
+    private function probeAntigravity(bool $usage): ?string
+    {
+        $home = $this->harnessAuthStore('antigravity') ?? $this->userHome();
+        return $this->probeCliProfile(
+            $usage ? 'antigravity-usage' : 'antigravity',
+            $home,
+            $this->antigravityAuthFile($home . '/.gemini/antigravity-cli')
+        );
+    }
+
     /**
      * Group native effort variants without truncating model IDs that happen to end in a level.
      */
     public function fetchModelsFromProvider(): array
     {
-        $home = $this->harnessAuthStore('antigravity') ?? $this->userHome();
-        $listing = $this->probeCliProfile(
-            'antigravity',
-            $home,
-            $this->antigravityAuthFile($home . '/.gemini/antigravity-cli')
-        );
+        $listing = $this->probeAntigravity(usage: false);
+        $this->modelLabels = [];
         $levels = $this->getEffortValues();
         $variants = [];
         foreach (explode("\n", (string) $listing) as $line) {
@@ -17487,9 +17501,11 @@ class ai_antigravity extends ai_harness
                 in_array($variant[2], $levels, strict: true) &&
                 str_ends_with(strtolower($label), '(' . $variant[2] . ')')
             ) {
-                $variants[$variant[1]][$variant[2]] = true;
-                continue;
+                $id = $variant[1];
+                $label = rtrim(substr($label, offset: 0, length: -strlen($variant[2]) - 2));
+                $variants[$id][$variant[2]] = true;
             }
+            $this->modelLabels[$id] = $label;
             $variants[$id] ??= [];
         }
 
@@ -17516,6 +17532,64 @@ class ai_antigravity extends ai_harness
                 };
         }
         return $models;
+    }
+
+    /**
+     * Native quota groups list display names, not model IDs or individual effort variants.
+     */
+    public function getCliUsageLimits(bool $fresh = false): ?array
+    {
+        if (!$fresh) {
+            return parent::getCliUsageLimits();
+        }
+        $output = $this->probeAntigravity(usage: true);
+        if ($output === null) {
+            return parent::getCliUsageLimits(fresh: true);
+        }
+        $usage = json_decode($output);
+        $label = $this->modelLabels[$this->model] ?? '';
+        $groups = $usage->command->data->groups ?? null;
+        if (
+            $label === '' ||
+            ($usage->status ?? null) !== 'SUCCESS' ||
+            ($usage->command->name ?? null) !== 'usage' ||
+            !is_array($groups)
+        ) {
+            return null;
+        }
+        $limits = [];
+        foreach ($groups as $group) {
+            if (!is_string($group->description ?? null) || !is_array($group->buckets ?? null)) {
+                return null;
+            }
+            $members = preg_split('/[:,]\s*/', $group->description);
+            if (!in_array($label, $members, strict: true)) {
+                continue;
+            }
+            foreach ($group->buckets as $bucket) {
+                $fraction = $bucket->remaining_fraction ?? null;
+                $reset = is_string($bucket->reset_time ?? null) ? strtotime($bucket->reset_time) : false;
+                $window = $bucket->window ?? null;
+                if (
+                    !is_string($window) ||
+                    $window === '' ||
+                    !is_numeric($fraction) ||
+                    $fraction < 0 ||
+                    $fraction > 1 ||
+                    $reset === false ||
+                    $reset <= time()
+                ) {
+                    return null;
+                }
+                $limits[] = [
+                    'type' => $window,
+                    'scope' => null,
+                    'percent used' => 100 - $fraction * 100,
+                    'resets_at' => date(\DateTimeInterface::ATOM, $reset)
+                ];
+            }
+        }
+        return $limits ?: null;
     }
 
     protected function binaryName(): string
