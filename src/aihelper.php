@@ -6508,8 +6508,14 @@ abstract class aihelper
     protected function openAiReleaseMetadata(string $name): array
     {
         $costs = match ($name) {
-            'gpt-6.2-sol' => ['input' => 0.000002, 'input_cached' => 0.0000001, 'output' => 0.00001],
-            'gpt-6.3-astra', 'gpt-6.2-astra' => ['input' => 0.000008, 'input_cached' => 0.0000004, 'output' => 0.00004],
+            'gpt-6.2-sol' => ['input' => 2e-6, 'input_cached' => 1e-7, 'output' => 1e-5],
+            'gpt-6.3-astra', 'gpt-6.2-astra' => ['input' => 8e-6, 'input_cached' => 4e-7, 'output' => 4e-5],
+            'gpt-6.1-terra' => ['input' => 1e-6, 'input_cached' => 5e-8, 'output' => 5e-6],
+            'gpt-6-sol' => ['input' => 2e-6, 'input_cached' => 2e-7, 'output' => 1e-5],
+            'gpt-6-luna' => ['input' => 1e-7, 'input_cached' => 1e-8, 'output' => 5e-7],
+            'gpt-5.6-terra' => ['input' => 2e-6, 'input_cached' => 2e-7, 'output' => 1.2e-5],
+            'gpt-5.6-luna' => ['input' => 2e-7, 'input_cached' => 2e-8, 'output' => 1.2e-6],
+            'gpt-5.5' => ['input' => 5e-6, 'input_cached' => 5e-7, 'output' => 3e-5],
             default => []
         };
         if ($costs === []) {
@@ -6523,7 +6529,11 @@ abstract class aihelper
             'supports_tools' => true,
             'supports_image_to_text' => true,
             'supports_effort' => true,
-            'efforts' => ['low', 'medium', 'high', 'xhigh', 'max']
+            'efforts' => match ($name) {
+                'gpt-5.5' => ['none', 'low', 'medium', 'high', 'xhigh'],
+                'gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol' => ['low', 'medium', 'high', 'xhigh', 'max'],
+                default => ['none', 'low', 'medium', 'high', 'xhigh', 'max']
+            }
         ];
     }
 
@@ -12001,12 +12011,11 @@ class ai_cliproxyapi extends ai_openrouter
                 $models[$model_key]['supports_effort'] = true;
                 $models[$model_key]['efforts'] = ['low', 'medium', 'high', 'xhigh', 'max'];
             }
-            $models[$model_key] = array_replace($models[$model_key], $this->openAiReleaseMetadata($model['name']));
-            if (!str_starts_with((string) $model['name'], 'gpt-5')) {
-                continue;
+            if (str_starts_with((string) $model['name'], 'gpt-5')) {
+                $models[$model_key]['supports_effort'] = true;
+                $models[$model_key]['efforts'] = $this->getEffortValues();
             }
-            $models[$model_key]['supports_effort'] = true;
-            $models[$model_key]['efforts'] = $this->getEffortValues();
+            $models[$model_key] = array_replace($models[$model_key], $this->openAiReleaseMetadata($model['name']));
         }
         return $models;
     }
@@ -14729,6 +14738,21 @@ class ai_codex extends ai_harness
             'default' => false
         ],
         [
+            'name' => 'gpt-6.1-terra',
+            'context_length' => 500_000,
+            'max_output_tokens' => 128_000,
+            'costs' => ['input' => 1e-6, 'input_cached' => 5e-8, 'output' => 5e-6],
+            'supports_temperature' => false,
+            'supports_tools' => true,
+            'supports_text_to_image' => false,
+            'supports_text_to_audio' => false,
+            'supports_image_to_text' => true,
+            'supports_audio_to_text' => false,
+            'supports_effort' => true,
+            'efforts' => ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+            'default' => false
+        ],
+        [
             'name' => 'gpt-6-astra',
             'context_length' => 272000,
             'max_output_tokens' => 128000,
@@ -14744,6 +14768,36 @@ class ai_codex extends ai_harness
             'default' => false
         ],
         [
+            'name' => 'gpt-6-sol',
+            'context_length' => 272_000,
+            'max_output_tokens' => 128_000,
+            'costs' => ['input' => 2e-6, 'input_cached' => 2e-7, 'output' => 1e-5],
+            'supports_temperature' => false,
+            'supports_tools' => true,
+            'supports_text_to_image' => false,
+            'supports_text_to_audio' => false,
+            'supports_image_to_text' => true,
+            'supports_audio_to_text' => false,
+            'supports_effort' => true,
+            'efforts' => ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+            'default' => false
+        ],
+        [
+            'name' => 'gpt-6-luna',
+            'context_length' => 272_000,
+            'max_output_tokens' => 128_000,
+            'costs' => ['input' => 1e-7, 'input_cached' => 1e-8, 'output' => 5e-7],
+            'supports_temperature' => false,
+            'supports_tools' => true,
+            'supports_text_to_image' => false,
+            'supports_text_to_audio' => false,
+            'supports_image_to_text' => true,
+            'supports_audio_to_text' => false,
+            'supports_effort' => true,
+            'efforts' => ['low', 'medium', 'high', 'xhigh', 'max'],
+            'default' => false
+        ],
+        [
             'name' => 'gpt-5.6-sol',
             'context_length' => 400000,
             'max_output_tokens' => 128000,
@@ -14756,6 +14810,51 @@ class ai_codex extends ai_harness
             'supports_audio_to_text' => false,
             'supports_effort' => true,
             'efforts' => ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+            'default' => false
+        ],
+        [
+            'name' => 'gpt-5.6-terra',
+            'context_length' => 272_000,
+            'max_output_tokens' => 128_000,
+            'costs' => ['input' => 2e-6, 'input_cached' => 2e-7, 'output' => 1.2e-5],
+            'supports_temperature' => false,
+            'supports_tools' => true,
+            'supports_text_to_image' => false,
+            'supports_text_to_audio' => false,
+            'supports_image_to_text' => true,
+            'supports_audio_to_text' => false,
+            'supports_effort' => true,
+            'efforts' => ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+            'default' => false
+        ],
+        [
+            'name' => 'gpt-5.6-luna',
+            'context_length' => 272_000,
+            'max_output_tokens' => 128_000,
+            'costs' => ['input' => 2e-7, 'input_cached' => 2e-8, 'output' => 1.2e-6],
+            'supports_temperature' => false,
+            'supports_tools' => true,
+            'supports_text_to_image' => false,
+            'supports_text_to_audio' => false,
+            'supports_image_to_text' => true,
+            'supports_audio_to_text' => false,
+            'supports_effort' => true,
+            'efforts' => ['low', 'medium', 'high', 'xhigh', 'max'],
+            'default' => false
+        ],
+        [
+            'name' => 'gpt-5.5',
+            'context_length' => 272_000,
+            'max_output_tokens' => 128_000,
+            'costs' => ['input' => 5e-6, 'input_cached' => 5e-7, 'output' => 3e-5],
+            'supports_temperature' => false,
+            'supports_tools' => true,
+            'supports_text_to_image' => false,
+            'supports_text_to_audio' => false,
+            'supports_image_to_text' => true,
+            'supports_audio_to_text' => false,
+            'supports_effort' => true,
+            'efforts' => ['low', 'medium', 'high', 'xhigh'],
             'default' => false
         ],
         [

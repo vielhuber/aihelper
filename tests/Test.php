@@ -2675,8 +2675,14 @@ class Test extends \PHPUnit\Framework\TestCase
                 'gpt-6.3-astra' => ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
                 'gpt-6.2-astra' => ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
                 'gpt-6.1-sol' => ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+                'gpt-6.1-terra' => ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
                 'gpt-6-astra' => ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+                'gpt-6-sol' => ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+                'gpt-6-luna' => ['low', 'medium', 'high', 'xhigh', 'max'],
                 'gpt-5.6-sol' => ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+                'gpt-5.6-terra' => ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+                'gpt-5.6-luna' => ['low', 'medium', 'high', 'xhigh', 'max'],
+                'gpt-5.5' => ['low', 'medium', 'high', 'xhigh'],
                 'gpt-5.5-codex' => ['minimal', 'low', 'medium', 'high', 'xhigh']
             ],
             'claudecode' => ['low', 'medium', 'high', 'xhigh', 'max']
