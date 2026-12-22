@@ -9528,7 +9528,7 @@ class ai_anthropic extends aihelper
                     ) {
                         continue;
                     }
-                    $models[] = ['name' => $name, 'context_length' => 128000];
+                    $models[] = ['name' => $name, 'context_length' => 128_000];
                 }
             }
         }
@@ -9863,24 +9863,25 @@ class ai_anthropic extends aihelper
                 ? $configured_effort !== 'none'
                 : $this->enable_thinking !== false && ($this->enable_thinking === true || $supports_thinking);
 
-        if (($supports_thinking || $configured_effort !== null) && $want_thinking) {
-            if ($adaptive_thinking) {
-                // new API: use adaptive thinking + effort level instead of enabled/budget_tokens
-                $args['thinking'] = ['type' => 'adaptive'];
-                $args['output_config']['effort'] = $this->getEffortLevel($configured_effort);
-            } else {
-                $args['thinking'] = [
-                    'type' => 'enabled',
-                    'budget_tokens' =>
-                        $configured_effort !== null
-                            ? max(1024, $this->getEffortBudgetTokensForRequest($configured_effort))
-                            : 10000
-                ];
-            }
-            // temperature must be 1 when thinking is enabled
-            $args['temperature'] = 1.0;
+        if (!$want_thinking || (!$supports_thinking && $configured_effort === null)) {
+            return $args;
         }
 
+        if ($adaptive_thinking) {
+            unset($args['temperature']);
+            $args['thinking'] = ['type' => 'adaptive'];
+            $args['output_config']['effort'] = $configured_effort ?? $this->getEffortLevel();
+            return $args;
+        }
+
+        $args['thinking'] = [
+            'type' => 'enabled',
+            'budget_tokens' =>
+                $configured_effort !== null
+                    ? max(1024, $this->getEffortBudgetTokensForRequest($configured_effort))
+                    : 10_000
+        ];
+        $args['temperature'] = 1.0;
         return $args;
     }
 
@@ -9893,7 +9894,10 @@ class ai_anthropic extends aihelper
             headers: [
                 'x-api-key' => $this->api_key,
                 'anthropic-version' => '2023-06-01',
-                'anthropic-beta' => 'mcp-client-2025-04-04,interleaved-thinking-2025-05-14'
+                'anthropic-beta' =>
+                    ($args['thinking']['type'] ?? null) === 'adaptive'
+                        ? 'mcp-client-2025-04-04'
+                        : 'mcp-client-2025-04-04,interleaved-thinking-2025-05-14'
             ],
             timeout: $this->timeout,
             stream_callback: $this->getStreamCallback()
@@ -14052,6 +14056,72 @@ class ai_claudecode extends ai_harness
             'context_length' => 1000000,
             'max_output_tokens' => 128000,
             'costs' => ['input' => 0.00001, 'input_cached' => 0.00000025, 'output' => 0.00005],
+            'supports_temperature' => false,
+            'supports_tools' => true,
+            'supports_text_to_image' => false,
+            'supports_text_to_audio' => false,
+            'supports_image_to_text' => true,
+            'supports_audio_to_text' => false,
+            'supports_effort' => true,
+            'efforts' => ['low', 'medium', 'high', 'xhigh', 'max'],
+            'default' => false
+        ],
+        [
+            'name' => 'claude-opus-5-6',
+            'context_length' => 1_000_000,
+            'max_output_tokens' => 128_000,
+            'costs' => ['input' => 4e-6, 'input_cached' => 2e-7, 'output' => 2e-5],
+            'supports_temperature' => false,
+            'supports_tools' => true,
+            'supports_text_to_image' => false,
+            'supports_text_to_audio' => false,
+            'supports_image_to_text' => true,
+            'supports_audio_to_text' => false,
+            'supports_effort' => true,
+            'efforts' => ['low', 'medium', 'high', 'xhigh', 'max'],
+            'default' => false
+        ],
+        [
+            'name' => 'claude-sonnet-5-6',
+            'context_length' => 1_000_000,
+            'max_output_tokens' => 128_000,
+            'costs' => ['input' => 2e-6, 'input_cached' => 1e-7, 'output' => 1e-5],
+            'supports_temperature' => false,
+            'supports_tools' => true,
+            'supports_text_to_image' => false,
+            'supports_text_to_audio' => false,
+            'supports_image_to_text' => true,
+            'supports_audio_to_text' => false,
+            'supports_effort' => true,
+            'efforts' => ['low', 'medium', 'high', 'xhigh', 'max'],
+            'default' => false
+        ],
+        [
+            'name' => 'claude-sonnet-5-5',
+            'context_length' => 1_000_000,
+            'max_output_tokens' => 128_000,
+            'costs' => ['input' => 2e-6, 'input_cached' => 1e-7, 'output' => 1e-5],
+            'supports_temperature' => false,
+            'supports_tools' => true,
+            'supports_text_to_image' => false,
+            'supports_text_to_audio' => false,
+            'supports_image_to_text' => true,
+            'supports_audio_to_text' => false,
+            'supports_effort' => true,
+            'efforts' => ['low', 'medium', 'high', 'xhigh', 'max'],
+            'default' => false
+        ],
+        [
+            'name' => 'claude-haiku-5-5',
+            'context_length' => 1_000_000,
+            'max_output_tokens' => 128_000,
+            'costs' => ['input' => 1e-7, 'input_cached' => 1e-8, 'output' => 5e-7],
+            'cost_tiers' => [
+                [
+                    'tier' => ['type' => 'context', 'size' => 100_000],
+                    'costs' => ['input' => 5e-7, 'input_cached' => 5e-8, 'output' => 2.5e-6]
+                ]
+            ],
             'supports_temperature' => false,
             'supports_tools' => true,
             'supports_text_to_image' => false,
