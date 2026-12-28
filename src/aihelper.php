@@ -14076,6 +14076,21 @@ class ai_claudecode extends ai_harness
             'default' => false
         ],
         [
+            'name' => 'claude-fable-5',
+            'context_length' => 1_000_000,
+            'max_output_tokens' => 128_000,
+            'costs' => ['input' => 1e-5, 'input_cached' => 1e-6, 'output' => 5e-5],
+            'supports_temperature' => false,
+            'supports_tools' => true,
+            'supports_text_to_image' => false,
+            'supports_text_to_audio' => false,
+            'supports_image_to_text' => true,
+            'supports_audio_to_text' => false,
+            'supports_effort' => true,
+            'efforts' => ['low', 'medium', 'high', 'xhigh', 'max'],
+            'default' => false
+        ],
+        [
             'name' => 'claude-opus-5-6',
             'context_length' => 1_000_000,
             'max_output_tokens' => 128_000,
@@ -14187,6 +14202,81 @@ class ai_claudecode extends ai_harness
             'default' => false
         ],
         [
+            'name' => 'claude-opus-4-8',
+            'context_length' => 1_000_000,
+            'max_output_tokens' => 128_000,
+            'costs' => ['input' => 5e-6, 'input_cached' => 5e-7, 'output' => 2.5e-5],
+            'supports_temperature' => false,
+            'supports_tools' => true,
+            'supports_text_to_image' => false,
+            'supports_text_to_audio' => false,
+            'supports_image_to_text' => true,
+            'supports_audio_to_text' => false,
+            'supports_effort' => true,
+            'efforts' => ['low', 'medium', 'high', 'xhigh', 'max'],
+            'default' => false
+        ],
+        [
+            'name' => 'claude-opus-4-7',
+            'context_length' => 1_000_000,
+            'max_output_tokens' => 128_000,
+            'costs' => ['input' => 5e-6, 'input_cached' => 5e-7, 'output' => 2.5e-5],
+            'supports_temperature' => false,
+            'supports_tools' => true,
+            'supports_text_to_image' => false,
+            'supports_text_to_audio' => false,
+            'supports_image_to_text' => true,
+            'supports_audio_to_text' => false,
+            'supports_effort' => true,
+            'efforts' => ['low', 'medium', 'high', 'xhigh', 'max'],
+            'default' => false
+        ],
+        [
+            'name' => 'claude-opus-4-6',
+            'context_length' => 1_000_000,
+            'max_output_tokens' => 128_000,
+            'costs' => ['input' => 5e-6, 'input_cached' => 5e-7, 'output' => 2.5e-5],
+            'supports_temperature' => false,
+            'supports_tools' => true,
+            'supports_text_to_image' => false,
+            'supports_text_to_audio' => false,
+            'supports_image_to_text' => true,
+            'supports_audio_to_text' => false,
+            'supports_effort' => true,
+            'efforts' => ['low', 'medium', 'high', 'max'],
+            'default' => false
+        ],
+        [
+            'name' => 'claude-opus-4-5-20251101',
+            'context_length' => 200_000,
+            'max_output_tokens' => 64_000,
+            'costs' => ['input' => 5e-6, 'input_cached' => 5e-7, 'output' => 2.5e-5],
+            'supports_temperature' => false,
+            'supports_tools' => true,
+            'supports_text_to_image' => false,
+            'supports_text_to_audio' => false,
+            'supports_image_to_text' => true,
+            'supports_audio_to_text' => false,
+            'supports_effort' => false,
+            'efforts' => [],
+            'default' => false
+        ],
+        [
+            'name' => 'claude-sonnet-4-6',
+            'context_length' => 1_000_000,
+            'max_output_tokens' => 128_000,
+            'costs' => ['input' => 3e-6, 'input_cached' => 3e-7, 'output' => 1.5e-5],
+            'supports_temperature' => false,
+            'supports_tools' => true,
+            'supports_text_to_image' => false,
+            'supports_text_to_audio' => false,
+            'supports_image_to_text' => true,
+            'supports_audio_to_text' => false,
+            'supports_effort' => true,
+            'efforts' => ['low', 'medium', 'high', 'max'],
+            'default' => false
+        ],
+        [
             'name' => 'claude-haiku-4-5-20251001',
             'context_length' => 200000,
             'max_output_tokens' => 64000,
@@ -14292,9 +14382,10 @@ class ai_claudecode extends ai_harness
             $args[] = '--model';
             $args[] = $this->model;
         }
-        if (in_array($this->effort, ['low', 'medium', 'high', 'xhigh', 'max'], true)) {
+        $effort = $this->getEffortForRequest();
+        if ($effort !== null) {
             $args[] = '--effort';
-            $args[] = $this->effort;
+            $args[] = $effort;
         }
         $args[] = '--dangerously-skip-permissions';
         // a plugin is the only way to hand claude code skills for a single run;

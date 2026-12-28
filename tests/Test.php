@@ -2708,7 +2708,11 @@ class Test extends \PHPUnit\Framework\TestCase
         foreach ($expectedEfforts as $provider => $efforts) {
             $harness = aihelper::create(provider: $provider);
             foreach ($harness->models as $model) {
-                $modelEfforts = $provider === 'codex' ? ($efforts[$model['name']] ?? null) : $efforts;
+                $modelEfforts = match ($model['name']) {
+                    'claude-opus-4-5-20251101' => [],
+                    'claude-opus-4-6', 'claude-sonnet-4-6' => ['low', 'medium', 'high', 'max'],
+                    default => $provider === 'codex' ? $efforts[$model['name']] ?? null : $efforts
+                };
                 $this->assertSame($modelEfforts !== [], $model['supports_effort'] ?? false, (string) ($model['name'] ?? 'unknown'));
                 $this->assertNotNull($modelEfforts, (string) ($model['name'] ?? 'unknown'));
                 $this->assertSame($modelEfforts, $model['efforts'] ?? [], (string) ($model['name'] ?? 'unknown'));
