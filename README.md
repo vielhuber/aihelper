@@ -18,13 +18,12 @@ composer require vielhuber/aihelper
 
 ## usage
 
-For direct APIs, leave `harness` null. For agents, pass `harness`, `provider` and `model` separately. Existing calls still work.
-
 ```php
 use vielhuber\aihelper\aihelper;
 
 $ai = aihelper::create(
-    provider: 'anthropic', // anthropic|google|openai|xai|deepseek|openrouter|cliproxyapi|elevenlabs|typesafe|nvidia|llamacpp|lmstudio|claudecode|codex|opencode|antigravity
+    harness: null, // null|claudecode|codex|opencode|antigravity|pi|hermes
+    provider: 'anthropic', // anthropic|google|openai|xai|deepseek|openrouter|cliproxyapi|elevenlabs|typesafe|nvidia|llamacpp|lmstudio
     model: 'claude-opus-4-1', // claude-opus-4-1|gemini-2.5-pro|gpt-5|grok-4|deepseek-chat|qwen/qwen3-coder-next|...
     effort: null, // null|none|minimal|low|medium|high|xhigh|max|ultra — reasoning effort, ignored when the provider/model has no supported reasoning control
     temperature: 1.0, // controls the randomness of the text generated
@@ -76,7 +75,7 @@ $ai->ask(prompt: 'Fasse die folgenden Dokumente zusammen.', files: ['1.pdf', '2.
 $ai->ask(prompt: 'Was habe ich vorher gefragt?');
 // ['response' => 'Du hast gefragt: "Wie lautet das erste Wort in der PDF?"', 'success' => true, 'costs' => 0.001]
 
-$ai = aihelper::create(provider: 'openai', model: 'gpt-image-1', api_key: '**API Key**');
+$ai = aihelper::create(harness: null, provider: 'openai', model: 'gpt-image-1', api_key: '**API Key**');
 
 $ai->image(
     prompt: 'a red cat on a blue couch',  // text description of the desired image
@@ -95,7 +94,7 @@ $ai->image(prompt: 'a red cat on a blue couch', n: 3, output_file: '/tmp/cat.png
 
 $ai->image(prompt: 'add a hat', input_file: 'cat.png'); // edit / variation
 
-$ai = aihelper::create(provider: 'openai', model: 'gpt-4o-mini-tts', api_key: '**API Key**');
+$ai = aihelper::create(harness: null, provider: 'openai', model: 'gpt-4o-mini-tts', api_key: '**API Key**');
 
 $ai->audio(
     prompt: 'Hallo, wie geht es dir?', // text to synthesize
@@ -110,7 +109,7 @@ $ai->audio(prompt: 'Hallo, wie geht es dir?', output_file: '/tmp/hi.mp3');
 
 aihelper::getProviders() // gets overview of providers and models with costs and additional infos
 
-aihelper::create(provider: '...', api_key: '...')->fetchModels() // get resolved model catalog
+aihelper::create(harness: null, provider: 'openai', model: null, api_key: $apiKey)->fetchModels(); // get resolved model catalog
 
 $ai->ping() // gets health, returns true|false
 
@@ -119,7 +118,7 @@ $ai->getSessionId() // get current session id
 $ai->getSessionContent() // gets messages in chat history
 
 // manually populate history
-$ai = aihelper::create(...);
+$ai = aihelper::create(harness: null, provider: 'openai', model: 'gpt-5', api_key: $apiKey);
 $ai->prependPromptToSession(prompt: '...', files: [...]);
 $ai->appendPromptToSession(prompt: '...', files: [...]);
 
@@ -153,7 +152,7 @@ Use [TypeSafe](https://docs.typesafe.ai/introduction) with `evaluate()` instead 
 ```php
 use vielhuber\aihelper\aihelper;
 
-$ai = aihelper::create(provider: 'typesafe', model: 'jev-latest', api_key: $apiKey);
+$ai = aihelper::create(harness: null, provider: 'typesafe', model: 'jev-latest', api_key: $apiKey);
 
 $ticket = [
     'message' => 'Meine Rechnung wurde doppelt abgebucht. Bitte sofort erstatten.',
@@ -228,7 +227,7 @@ Paid live tests (requires `TYPESAFE_API_KEY`):
 
 ### cli harnesses
 
-Install and authenticate the agent on the execution host. Use `claudecode` with `anthropic`, `codex` with `openai` and `antigravity` with `google`.
+install and authenticate the agent on the execution host.
 
 ```
 npm i -g @anthropic-ai/claude-code @openai/codex
@@ -240,25 +239,32 @@ opencode auth login --standalone
 agy
 ```
 
-[Pi](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/sdk.md) (`pi`) requires the npm CLI with SDK support. [Hermes Agent](https://github.com/NousResearch/hermes-agent) (`hermes`) uses its Python environment. Pass the native provider and model ID.
+[pi](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/sdk.md) requires the npm cli with sdk support. [hermes agent](https://github.com/NousResearch/hermes-agent) uses its python environment.
 
-OpenCode v2 requires Node.js. Sign in to `opencode-go`, `synthetic` or `openrouter`. For a dedicated OpenRouter profile:
+```php
+$antigravity = aihelper::create(harness: 'antigravity', provider: 'google', model: null);
+$pi = aihelper::create(harness: 'pi', provider: 'openrouter', model: 'openai/gpt-5');
+$hermes = aihelper::create(harness: 'hermes', provider: 'openrouter', model: 'openai/gpt-5');
+```
+
+opencode v2 requires node.js. sign in to `opencode-go`, `synthetic` or `openrouter`. for a dedicated openrouter profile:
 
 ```sh
 XDG_DATA_HOME="$PROFILE/opencode/data" XDG_CONFIG_HOME="$PROFILE/opencode/config" opencode auth login openrouter --standalone
 ```
 
 ```php
-$ai = aihelper::create(
-    provider: 'opencode',
-    model: 'openrouter/openai/gpt-6.2-sol',
+$opencode = aihelper::create(
+    harness: 'opencode',
+    provider: 'openrouter',
+    model: 'openai/gpt-6.2-sol',
     effort: 'xhigh',
     cli_auth_home: '/path/to/profile',
     cli_session_home: '/path/to/chat'
 );
 ```
 
-The same selection works with `harness: 'opencode'`, `provider: 'openrouter'` and `model: 'openai/gpt-6.2-sol'`. Never replay a prompt after uncertain delivery. Of the `setInputCallback()` receipts, only `not_accepted` is safe to retry.
+never replay a prompt after uncertain delivery. of the `setInputCallback()` receipts, only `not_accepted` is safe to retry.
 
 ### opencode automations
 
@@ -335,7 +341,9 @@ Agents resume the latest workspace session by default. Set `cli_resume_latest: f
 
 ```php
 $ai = aihelper::create(
-    provider: 'claudecode',
+    harness: 'claudecode',
+    provider: 'anthropic',
+    model: null,
     system_prompt: 'Du bist ein Assistent für Tabellen und Tickets.',
     cli_workdir: '/var/www/project', // optional, defaults to a throwaway directory per session
     cli_ssh_host: 'host.docker.internal', // optional, runs locally when omitted
@@ -358,8 +366,8 @@ $ai->getCliUsageLimits();
 //     ['type' => 'weekly', 'scope' => 'Fable', 'percent used' => 93, 'resets_at' => '2026-07-06T03:03:00+02:00']
 // ]
 
-// list quotas for the active OpenCode Go and Synthetic keys in this profile
-$opencode = aihelper::create(provider: 'opencode', cli_auth_home: '/path/to/profile');
+// list quotas for the active opencode go and synthetic keys in this profile
+$opencode = aihelper::create(harness: 'opencode', provider: 'opencode-go', model: null, cli_auth_home: '/path/to/profile');
 $opencode->getCliUsageLimits();
 // [
 //     ['provider' => 'opencode-go', 'type' => '5-hour', 'scope' => null, 'percent used' => 20, ...],
@@ -367,11 +375,12 @@ $opencode->getCliUsageLimits();
 // ]
 
 // get manually redeemable codex reset credits
-$ai->getCliUsageResetCredits();
+$codex = aihelper::create(harness: 'codex', provider: 'openai', model: null);
+$codex->getCliUsageResetCredits();
 // ['available_count' => 1, 'credits' => [['title' => 'Full reset', 'expires_at' => '...']]]
 
 // redeem the next available codex reset credit
-$ai->triggerCliUsageReset();
+$codex->triggerCliUsageReset();
 // ['success' => true, 'status' => 'reset', 'windows_reset' => 2]
 
 // get all requests from a local clis
@@ -396,9 +405,11 @@ Set `stream: true` for [server-sent events](tests/stream/index.html).
 
 ```php
 $ai = aihelper::create(
-    /* ... */
+    harness: null,
+    provider: 'openai',
+    model: 'gpt-5',
+    api_key: $apiKey,
     stream: true
-    /* ... */
 );
 
 $result = $ai->ask('Wer wurde 2018 Fußball-Weltmeister?');
@@ -471,7 +482,10 @@ Return `true` from `abort_callback` to stop. Check `aborted` in the result.
 
 ```php
 $ai = aihelper::create(
-    /* ... */
+    harness: null,
+    provider: 'openai',
+    model: 'gpt-5',
+    api_key: $apiKey,
     abort_callback: fn(): bool => is_file('/tmp/cancel-' . $id)
 );
 
