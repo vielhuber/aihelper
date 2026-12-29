@@ -160,7 +160,8 @@ abstract class aihelper
         'claudecode' => ai_claudecode::class,
         'codex' => ai_codex::class,
         'opencode' => ai_opencode::class,
-        'antigravity' => ai_antigravity::class
+        'antigravity' => ai_antigravity::class,
+        'pi' => ai_pi::class
     ];
 
     public ?string $harness = null;
@@ -631,6 +632,14 @@ abstract class aihelper
         }
         $this->enable_thinking = $enable_thinking ?? $this->enable_thinking;
         $this->api_key = $api_key ?? $this->api_key;
+        if (
+            $this instanceof ai_sdk_harness &&
+            ($api_key !== null || $url !== null) &&
+            $harness_provider === null &&
+            str_contains((string) $model, '/')
+        ) {
+            $this->harness_provider = explode('/', $model, limit: 2)[0];
+        }
         $this->models = $this->fetchModels();
         $this->uses_default_model = $model === null;
         if ($model === null) {
@@ -2580,6 +2589,7 @@ abstract class aihelper
         $session_homes = array_unique(array_filter(array_map('realpath', $session_homes)));
         self::appendClaudeRequests($session_homes, $min_mtime, $in_range, $make_local, $requests);
         self::appendCodexRequests($session_homes, $min_mtime, $in_range, $make_local, $requests);
+        self::appendPiRequests($session_homes, $min_mtime, $in_range, $make_local, $requests);
         self::appendOpenCodeRequests(
             $session_homes,
             $date_from_time,
@@ -3312,6 +3322,73 @@ abstract class aihelper
     }
 
     /**
+     * Keep the native provider prefix even for nested model names.
+     */
+    private static function appendPiRequests(
+        array $session_homes,
+        int $min_mtime,
+        \Closure $in_range,
+        \Closure $make_local,
+        array &$requests
+    ): void {
+        $piDirectories = array_merge(
+            [(getenv('PI_CODING_AGENT_DIR') ?: (getenv('HOME') ?: '/root') . '/.pi/agent') . '/sessions'],
+            array_map(static fn(string $home): string => $home . '/pi/sessions', $session_homes)
+        );
+        foreach (array_unique(array_filter(array_map('realpath', $piDirectories))) as $directory) {
+            foreach (glob($directory . '/*/*.jsonl') ?: [] as $file) {
+                if ((filemtime($file) ?: 0) < $min_mtime) {
+                    continue;
+                }
+                $session = null;
+                $cwd = null;
+                $prompt = null;
+                foreach (self::readSessionLines($file) as $line) {
+                    $entry = json_decode($line, associative: true);
+                    if (($entry['type'] ?? null) === 'session') {
+                        $session = $entry['id'] ?? null;
+                        $cwd = $entry['cwd'] ?? null;
+                        continue;
+                    }
+                    $message = $entry['message'] ?? [];
+                    if (($message['role'] ?? null) === 'user') {
+                        $prompt = $message['content'] ?? null;
+                        continue;
+                    }
+                    if (
+                        ($message['role'] ?? null) !== 'assistant' ||
+                        !isset($message['usage'], $message['provider'], $message['model'], $entry['timestamp']) ||
+                        !$in_range(self::parseRequestTime($entry['timestamp']))
+                    ) {
+                        continue;
+                    }
+                    $usage = $message['usage'];
+                    $request = $make_local(
+                        $file,
+                        $entry['timestamp'],
+                        $message['provider'] . '/' . $message['model'],
+                        [
+                            'input_tokens' => $usage['input'] ?? 0,
+                            'output_tokens' => $usage['output'] ?? 0,
+                            'cache_read_input_tokens' => $usage['cacheRead'] ?? 0,
+                            'cache_creation_input_tokens' => $usage['cacheWrite'] ?? 0,
+                            'costs' => $usage['cost']['total'] ?? null
+                        ],
+                        source: 'pi',
+                        user_prompt: $prompt,
+                        cwd: $cwd
+                    );
+                    $request['error'] = ($message['stopReason'] ?? null) === 'error';
+                    $request['session_id'] = $session;
+                    $request['native_provider'] = $message['provider'];
+                    $request['native_model_id'] = $message['model'];
+                    $requests[] = $request;
+                }
+            }
+        }
+    }
+
+    /**
      * Account for the two native message schemas.
      */
     private static function openCodeUsageQuery(
@@ -3641,7 +3718,9 @@ abstract class aihelper
         if ($group_by) {
             $grouped = [];
             foreach ($requests as $row) {
-                $perModel = ($row['native_provider'] ?? null) === 'openrouter';
+                $perModel =
+                    ($row['native_provider'] ?? null) === 'openrouter' ||
+                ($row['source'] ?? null) === 'pi';
                 $key = $row['group_key'] ?? '';
                 if (($row['project'] ?? '') !== '') {
                     $key = ($row['source'] ?? 'proxy') . '|project:' . $row['project'];
@@ -3786,7 +3865,7 @@ abstract class aihelper
      */
     protected function fetchModelsDevProvider(string $provider): array
     {
-        if ($provider === 'openrouter') {
+        if ($provider === 'openrouter' && !($this instanceof ai_sdk_harness)) {
             return [];
         }
 
@@ -13640,6 +13719,7 @@ abstract class ai_harness extends ai_anthropic
     private const MODEL_CATALOG_FILES = [
         'claude' => ['.credentials.json', 'settings.json'],
         'codex' => ['auth.json', 'config.toml'],
+        'pi' => ['auth.json', 'settings.json', 'models.json'],
         'opencode' => ['auth.json'],
         'antigravity' => [
             'antigravity-oauth-token',
@@ -14655,7 +14735,7 @@ abstract class ai_harness extends ai_anthropic
         $this->harness_steer_pending = null;
         $this->harness_steer_id = null;
         $this->harness_steer_inflight = [];
-        $this->harness_accepts_steering = true;
+        $this->harness_accepts_steering = !($this instanceof ai_sdk_harness);
         $this->harness_stdin_open = true;
         stream_set_blocking($pipes[1], enable: false);
         stream_set_blocking($pipes[2], enable: false);
@@ -17763,6 +17843,7 @@ trait ProfileModelCatalog
     private function remoteCatalogPath(string $file): string
     {
         $roots = [
+            '$HOME/.pi/agent/' => '"${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"/',
             '$HOME/.local/share/' => '"${XDG_DATA_HOME:-$HOME/.local/share}"/',
             '$HOME/.config/' => '"${XDG_CONFIG_HOME:-$HOME/.config}"/',
             '$HOME/' => '"$HOME"/'
@@ -17785,9 +17866,11 @@ trait ProfileModelCatalog
         $home = $remote ? '$HOME' : (getenv('HOME') ?: '/root');
         $tool = $this->name === 'claudecode' ? 'claude' : $this->name;
         $profile = $this->harnessAuthStore($tool);
+        $profile ??= $this instanceof ai_sdk_harness ? $this->harnessStore($tool) : null;
         $environment = $remote ? [] : getenv();
         $directory = match ($tool) {
             'antigravity' => ($profile ?? $home) . '/.gemini/antigravity-cli',
+            'pi' => $profile ?? ($environment['PI_CODING_AGENT_DIR'] ?? $home . '/.pi/agent'),
             'opencode' => ($profile !== null
                 ? $profile . '/data'
                 : $environment['XDG_DATA_HOME'] ?? $home . '/.local/share') . '/opencode',
@@ -17828,7 +17911,7 @@ trait ProfileModelCatalog
                     '; do if [ -f "$db" ]; then stat -c "%i:%s:%y" "$db"; fi; done';
             }
             $command .=
-                '; env -0 | grep -zE "^[^=]*(_API_KEY|_AUTH_TOKEN|_BASE_URL|_HOME|_AGENT_DIR|_DB|OPENCODE_CONFIG(_CONTENT)?)=" | sort -z | sha256sum';
+                '; env -0 | grep -zE "^[^=]*(_API_KEY|_AUTH_TOKEN|_BASE_URL|_HOME|_AGENT_DIR|_DB|PI_OFFLINE|OPENCODE_CONFIG(_CONTENT)?)=" | sort -z | sha256sum';
             try {
                 $scope[] = $this->captureRemoteCommand($command, '', 'identify model profile');
             } catch (\RuntimeException) {
@@ -17839,7 +17922,7 @@ trait ProfileModelCatalog
             $environment = array_filter(
                 $environment,
                 static fn(string $key): bool => preg_match(
-                    '/(_API_KEY|_AUTH_TOKEN|_BASE_URL|^OPENCODE_CONFIG_CONTENT|^OPENCODE_DB)$/',
+                    '/(_API_KEY|_AUTH_TOKEN|_BASE_URL|^PI_OFFLINE|^OPENCODE_CONFIG_CONTENT|^OPENCODE_DB)$/',
                     $key
                 ) === 1,
                 ARRAY_FILTER_USE_KEY
@@ -17884,15 +17967,27 @@ trait ProfileModelCatalog
                 $models[0]['default'] = true;
             }
         }
-        if ($this instanceof ai_antigravity) {
+        if ($this instanceof ai_sdk_harness || $this instanceof ai_antigravity) {
             $catalogs = [];
             foreach ($models as $index => $model) {
-                $id = $model['name'];
-                $provider = str_starts_with($id, 'claude-') ? 'anthropic' : 'google';
+                if ($this instanceof ai_sdk_harness) {
+                    [$provider, $id] = explode('/', $model['name'], limit: 2);
+                }
+                if ($this instanceof ai_antigravity) {
+                    $id = $model['name'];
+                    $provider = str_starts_with($id, 'claude-') ? 'anthropic' : 'google';
+                }
                 $catalogs[$provider] ??= array_column($this->fetchModelsDevProvider($provider), null, 'name');
                 $metadata = $catalogs[$provider][$id] ?? [];
                 unset($metadata['default'], $metadata['test']);
                 $models[$index] = array_filter($model, static fn(mixed $value): bool => $value !== null) + $metadata;
+                if ($this instanceof ai_sdk_harness) {
+                    $models[$index]['costs'] = array_filter(
+                        $model['costs'] ?? [],
+                        static fn(mixed $rate): bool => $rate !== null
+                    ) +
+                        ($metadata['costs'] ?? []) + ['input' => null, 'input_cached' => null, 'output' => null];
+                }
             }
         }
         return $this->normalizeAndEnrichModels($models);
@@ -19946,6 +20041,188 @@ trait HarnessBridgeEvents
             'content' => $toolOutput
         ];
     }
+}
+
+abstract class ai_sdk_harness extends ai_bridge_harness
+{
+    public ?string $icon = null;
+    protected ?string $url = null;
+    public array $models = [];
+
+    protected function binaryName(): string
+    {
+        return $this->name;
+    }
+
+    protected function resolveBinary(): ?string
+    {
+        return parent::resolveBinary() !== null ? 'bash' : null;
+    }
+
+    /**
+     * A model name alone must never authorize access to another CLI's credentials.
+     */
+    protected function getCliUsageTool(): ?string
+    {
+        return null;
+    }
+
+    /**
+     * Use the same installed runtime for discovery and execution, including over SSH.
+     */
+    protected function runnerSource(): string
+    {
+        return (string) file_get_contents(__DIR__ . '/harness/' . static::RUNNER);
+    }
+
+    public function fetchModelsFromProvider(): array
+    {
+        if ($this->harness_provider === null && ($this->api_key !== null || $this->url !== null)) {
+            return [];
+        }
+        $models = $this->readNativeData([
+            'profile' => $this->harnessAuthStore($this->name) ?? $this->harnessStore($this->name),
+            'provider' => $this->harness_provider,
+            'explicitUrl' => $this->url !== null,
+            'explicitKey' => $this->api_key !== null
+        ]);
+        if (!is_array($models) || !array_is_list($models)) {
+            return [];
+        }
+        foreach ($models as $model) {
+            if (!is_string($model['name'] ?? null) || !preg_match('~^[^/\s]+/\S+$~D', $model['name'])) {
+                return [];
+            }
+        }
+        return $models;
+    }
+
+    /**
+     * Inspect native state without submitting a prompt or starting an agent.
+     */
+    protected function readNativeData(array $options): ?array
+    {
+        if ($this->resolveBinary() === null) {
+            return null;
+        }
+        $explicitKey = ($options['explicitKey'] ?? false) && isset($options['provider']);
+        $environment = [];
+        if ($explicitKey) {
+            $environment['AIHELPER_PROVIDER_KEY'] = $this->api_key;
+        }
+        if ($this->url !== null && isset($options['provider'])) {
+            $environment['AIHELPER_PROVIDER_URL'] = $this->url;
+        }
+        $prelude = $this->shellPrelude();
+        foreach ($environment as $variable => $value) {
+            if (str_contains($value, "\0")) {
+                throw new \RuntimeException('harness: invalid environment value.');
+            }
+            $prelude .= 'IFS= read -r -d "" ' . $variable . ' || exit 1; export ' . $variable . '; ';
+        }
+        $command = [
+            'timeout',
+            '25',
+            'bash',
+            '-c',
+            $prelude . static::LAUNCHER,
+            $this->name,
+            ...static::STDIN_ARGS,
+            json_encode($options, JSON_THROW_ON_ERROR)
+        ];
+        if ($this->isRemote()) {
+            $command = [...$this->sshCommand(), implode(' ', array_map('escapeshellarg', $command))];
+        }
+        $process = proc_open(
+            $command,
+            [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['file', '/dev/null', 'a']],
+            $pipes
+        );
+        if (!is_resource($process)) {
+            return null;
+        }
+        $source = ($environment === [] ? '' : implode("\0", $environment) . "\0") . $this->runnerSource();
+        $written = fwrite($pipes[0], $source);
+        fclose($pipes[0]);
+        $data = json_decode((string) stream_get_contents($pipes[1]), associative: true);
+        fclose($pipes[1]);
+        if (proc_close($process) !== 0 || $written !== strlen($source) || !is_array($data)) {
+            return null;
+        }
+        return $data;
+    }
+
+    protected function harnessEnvironmentOverrides(): array
+    {
+        $environment = $this->harnessMcpTokenEnvironment();
+        if ($this->api_key !== null) {
+            $environment['AIHELPER_PROVIDER_KEY'] = $this->api_key;
+        }
+        if ($this->url !== null) {
+            $environment['AIHELPER_PROVIDER_URL'] = $this->url;
+        }
+        return $environment;
+    }
+
+    protected function harnessPromptFilePaths(): array
+    {
+        return [];
+    }
+
+    protected function buildArgs(): array
+    {
+        $selection = explode('/', (string) $this->model, limit: 2);
+        if ($selection[0] === '' || ($selection[1] ?? '') === '') {
+            throw new \InvalidArgumentException('A native provider and model are required.');
+        }
+        $servers = [];
+        foreach ($this->harnessMcpServers() as $name => $server) {
+            $servers[$name] = [
+                'url' => $server['url'],
+                'tokenVariable' => $server['token'] ? $this->harnessMcpTokenVariable($name) : null,
+                'required' => $server['required'],
+                'reuse' => $server['reuse_connection']
+            ];
+        }
+        $config = [
+            'provider' => $selection[0],
+            'model' => $selection[1],
+            'explicitUrl' => $this->url !== null,
+            'explicitKey' => $this->api_key !== null,
+            'effort' => $this->enable_thinking === false ? 'none' : $this->effort,
+            'system' => $this->system_prompt,
+            'skills' => $this->placeSkills($this->name . '/' . $this->harness_run_id . '/skills'),
+            'memory' => $this->cli_native_memory,
+            'servers' => (object) $servers,
+            'session' => $this->cli_session_id,
+            'resume' => $this->cli_resume_latest,
+            'store' => $this->harnessStore($this->name),
+            'profile' => $this->harnessAuthStore($this->name),
+            'files' => $this->harnessFilePaths(),
+            'timeout' => $this->timeout,
+            'isolated' => $this->isolate_harness_config
+        ];
+        return [
+            '-c',
+            $this->shellPrelude() . static::LAUNCHER,
+            $this->name,
+            $this->payloadFile($this->harness_run_id . '/' . static::RUNNER, $this->runnerSource()),
+            $this->payloadFile(
+                $this->harness_run_id . '/' . $this->name . '.json',
+                json_encode($config, JSON_THROW_ON_ERROR)
+            )
+        ];
+    }
+}
+
+final class ai_pi extends ai_sdk_harness
+{
+    public ?string $name = 'pi';
+    public ?string $title = 'Pi';
+    public ?string $provider = 'Pi';
+    protected const RUNNER = 'pi.mjs';
+    protected const STDIN_ARGS = ['--input-type=module', '-'];
+    protected const LAUNCHER = 'binary=$(command -v pi) || exit 127; exec node "$@" "$binary"';
 }
 
 class ai_antigravity extends ai_harness
