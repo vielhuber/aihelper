@@ -20,6 +20,7 @@ trait LogSettings
 trait ModelSelection
 {
     public array $models = [];
+    public string $model_catalog_status = 'unavailable';
     protected ?string $model = null;
     protected bool $uses_default_model = true;
     protected ?string $effort = null;
@@ -139,6 +140,8 @@ abstract class aihelper
         enableLog as enable_log;
         disableLog as disable_log;
     }
+    private const MODEL_CATALOG_TTL = 900;
+    private const MODEL_CATALOG_MAX_AGE = 86_400;
     private const API_PROVIDERS = [
         'openai' => ai_openai::class,
         'anthropic' => ai_anthropic::class,
@@ -275,12 +278,14 @@ abstract class aihelper
             ]
             as $providerClass
         ) {
-            $providers__value = new $providerClass();
+            // Listing a local server must not load a model into GPU memory.
+            $providers__value = new $providerClass(model: '');
             $data[] = [
                 'provider' => $providers__value->provider,
                 'title' => $providers__value->title,
                 'name' => $providers__value->name,
                 'icon' => $providers__value->icon,
+                'model_catalog_status' => $providers__value->model_catalog_status,
                 'models' => $providers__value->models
             ];
         }
@@ -759,6 +764,7 @@ abstract class aihelper
         }
         $remote = $this instanceof ai_harness && $this->isRemote();
         $antigravity = in_array($tool, ['antigravity', 'antigravity-usage'], strict: true);
+        $catalog = in_array($tool, ['codex-models', 'claude-models'], strict: true);
         $lockScript =
             'umask 077; locks="${TMPDIR:-/tmp}/aihelper-refresh-$(id -u)"; ' .
             'mkdir -p "$locks" && [ ! -L "$locks" ] && [ -O "$locks" ] && chmod 700 "$locks" || exit 1; ' .
@@ -793,109 +799,12 @@ abstract class aihelper
                 return null;
             }
             $temporaryCreated = true;
-            $store->prepare([dirname($temporaryPath)], [$temporaryPath => $nativePath]);
+            $links = $catalog && !$remote && !is_file($nativePath) ? [] : [$temporaryPath => $nativePath];
+            $store->prepare([dirname($temporaryPath)], $links);
             $store->isolateAuthentication();
             $home = $temporaryHome;
-            $arguments = match ($tool) {
-                'codex' => ['env', 'CODEX_HOME=' . $home, 'codex', 'app-server'],
-                'claude' => [
-                    'env',
-                    'CLAUDE_CONFIG_DIR=' . $home,
-                    'claude',
-                    '--print',
-                    '--input-format',
-                    'stream-json',
-                    '--output-format',
-                    'stream-json',
-                    '--verbose',
-                    '--no-session-persistence',
-                    '--setting-sources',
-                    '',
-                    '--settings',
-                    '{"disableAllHooks":true}',
-                    '--strict-mcp-config',
-                    '--mcp-config',
-                    '{"mcpServers":{}}'
-                ],
-                'antigravity' => ['env', 'HOME=' . $home, 'agy', 'models'],
-                'antigravity-usage' => ['env', 'HOME=' . $home, 'agy', 'usage', '--json']
-            };
-            if ($remote) {
-                $arguments = [
-                    ...$this->sshCommand(),
-                    $this->remoteShell(implode(' ', array_map('escapeshellarg', $arguments)))
-                ];
-            }
-            if (!$remote && $antigravity && $this instanceof ai_harness) {
-                $arguments = ['sh', '-c', $this->shellPrelude() . 'exec "$@"', 'sh', ...$arguments];
-            }
-            $process = proc_open(
-                $arguments,
-                [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['file', '/dev/null', 'w']],
-                $pipes,
-                sys_get_temp_dir()
-            );
-            if (!is_resource($process)) {
-                return null;
-            }
-            try {
-                stream_set_blocking($pipes[1], false);
-                if ($tool === 'codex') {
-                    fwrite(
-                        $pipes[0],
-                        json_encode([
-                            'id' => 1,
-                            'method' => 'initialize',
-                            'params' => ['clientInfo' => ['name' => 'aihelper-usage', 'version' => '1.0.0']]
-                        ]) . "\n"
-                    );
-                }
-                if ($tool !== 'codex') {
-                    fclose($pipes[0]);
-                }
-                $buffer = '';
-                $deadline = microtime(true) + 20;
-                while (microtime(true) < $deadline) {
-                    $chunk = fread($pipes[1], 65536);
-                    if ($tool !== 'claude' && $chunk !== false) {
-                        $buffer .= $chunk;
-                    }
-                    if ($tool === 'codex') {
-                        while (($position = strpos($buffer, "\n")) !== false) {
-                            $event = json_decode(substr($buffer, 0, $position), true);
-                            $buffer = substr($buffer, $position + 1);
-                            if (isset($event['error']) || ($event['id'] ?? null) === 2) {
-                                break 2;
-                            }
-                            if (($event['id'] ?? null) === 1) {
-                                fwrite(
-                                    $pipes[0],
-                                    "{\"method\":\"initialized\"}\n" .
-                                        "{\"id\":2,\"method\":\"account/read\",\"params\":{\"refreshToken\":true}}\n"
-                                );
-                            }
-                        }
-                    }
-                    $status = proc_get_status($process);
-                    if (!$status['running']) {
-                        if ($antigravity && $status['exitcode'] === 0) {
-                            return $buffer . stream_get_contents($pipes[1]);
-                        }
-                        break;
-                    }
-                    usleep(20000);
-                }
-            } finally {
-                foreach ($pipes as $pipe) {
-                    if (is_resource($pipe)) {
-                        fclose($pipe);
-                    }
-                }
-                if (proc_get_status($process)['running']) {
-                    proc_terminate($process, 9);
-                }
-                proc_close($process);
-            }
+            $arguments = $this->profileProbeCommand($tool, $home, $remote, $antigravity, $catalog);
+            return $this->readProfileProbe($arguments, $tool, $antigravity, $catalog);
         } finally {
             try {
                 $store->persist();
@@ -924,6 +833,135 @@ abstract class aihelper
                     proc_close($lockProcess);
                 }
             }
+        }
+    }
+
+    /**
+     * Use the CLI login environment without starting a persistent agent.
+     */
+    private function profileProbeCommand(
+        string $tool,
+        string $home,
+        bool $remote,
+        bool $antigravity,
+        bool $catalog
+    ): array {
+        $arguments = match ($tool) {
+            'codex' => ['env', 'CODEX_HOME=' . $home, 'codex', 'app-server'],
+            'codex-models' => ['env', 'CODEX_HOME=' . $home, 'codex', 'debug', 'models'],
+            'claude', 'claude-models' => [
+                'env',
+                'CLAUDE_CONFIG_DIR=' . $home,
+                'claude',
+                '--print',
+                '--input-format',
+                'stream-json',
+                '--output-format',
+                'stream-json',
+                '--verbose',
+                '--no-session-persistence',
+                '--setting-sources',
+                '',
+                '--settings',
+                '{"disableAllHooks":true}',
+                '--strict-mcp-config',
+                '--mcp-config',
+                '{"mcpServers":{}}'
+            ],
+            'antigravity' => ['env', 'HOME=' . $home, 'agy', 'models'],
+            'antigravity-usage' => ['env', 'HOME=' . $home, 'agy', 'usage', '--json']
+        };
+        if ($remote) {
+            $arguments = [
+                ...$this->sshCommand(),
+                $this->remoteShell(implode(' ', array_map('escapeshellarg', $arguments)))
+            ];
+        }
+        if (!$remote && ($antigravity || $catalog) && $this instanceof ai_harness) {
+            $arguments = ['sh', '-c', $this->shellPrelude() . 'exec "$@"', 'sh', ...$arguments];
+        }
+
+        return $arguments;
+    }
+
+    /**
+     * Stop an interactive account probe after the first native reply.
+     */
+    private function readProfileProbe(array $arguments, string $tool, bool $antigravity, bool $catalog): ?string
+    {
+        $process = proc_open(
+            $arguments,
+            [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['file', '/dev/null', 'w']],
+            $pipes,
+            sys_get_temp_dir()
+        );
+        if (!is_resource($process)) {
+            return null;
+        }
+        try {
+            stream_set_blocking($pipes[1], enable: false);
+            if ($tool === 'codex') {
+                fwrite(
+                    $pipes[0],
+                    json_encode([
+                        'id' => 1,
+                        'method' => 'initialize',
+                        'params' => ['clientInfo' => ['name' => 'aihelper-usage', 'version' => '1.0.0']]
+                    ]) . "\n"
+                );
+            }
+            if ($tool === 'claude-models') {
+                fwrite(
+                    $pipes[0],
+                    '{"type":"control_request","request_id":"catalog","request":{"subtype":"initialize","hooks":{}}}' .
+                        "\n"
+                );
+            }
+            if ($tool !== 'codex') {
+                fclose($pipes[0]);
+            }
+            $buffer = '';
+            $deadline = microtime(true) + 20;
+            while (microtime(true) < $deadline) {
+                $chunk = fread($pipes[1], length: 65_536);
+                if ($tool !== 'claude' && $chunk !== false) {
+                    $buffer .= $chunk;
+                }
+                if ($tool === 'codex') {
+                    while (($position = strpos($buffer, needle: "\n")) !== false) {
+                        $event = json_decode(substr($buffer, offset: 0, length: $position), associative: true);
+                        $buffer = substr($buffer, $position + 1);
+                        if (isset($event['error']) || ($event['id'] ?? null) === 2) {
+                            break 2;
+                        }
+                        if (($event['id'] ?? null) === 1) {
+                            fwrite(
+                                $pipes[0],
+                                "{\"method\":\"initialized\"}\n" .
+                                    "{\"id\":2,\"method\":\"account/read\",\"params\":{\"refreshToken\":true}}\n"
+                            );
+                        }
+                    }
+                }
+                $status = proc_get_status($process);
+                if (!$status['running']) {
+                    if (($antigravity || $catalog) && $status['exitcode'] === 0) {
+                        return $buffer . stream_get_contents($pipes[1]);
+                    }
+                    break;
+                }
+                usleep(20_000);
+            }
+        } finally {
+            foreach ($pipes as $pipe) {
+                if (is_resource($pipe)) {
+                    fclose($pipe);
+                }
+            }
+            if (proc_get_status($process)['running']) {
+                proc_terminate($process, signal: 9);
+            }
+            proc_close($process);
         }
         return null;
     }
@@ -6882,32 +6920,322 @@ abstract class aihelper
         return $schema;
     }
 
+    /**
+     * Separate credentials, endpoints and remote accounts without persisting their values.
+     */
+    protected function modelCatalogKey(): ?string
+    {
+        $scope = [
+            static::class,
+            $this->name,
+            $this->url,
+            $this->api_key,
+            $this->cli_auth_home,
+            $this->ssh_host,
+            $this->ssh_user,
+            $this->ssh_port,
+            $this->ssh_key
+        ];
+        return hash('sha256', serialize($scope));
+    }
+
+    /**
+     * Never share a private catalog through a directory controlled by another user.
+     */
+    private function modelCatalogPath(): ?string
+    {
+        $key = $this->modelCatalogKey();
+        if ($key === null) {
+            return null;
+        }
+        $user = function_exists('posix_geteuid') ? posix_geteuid() : getmyuid();
+        $directory = sys_get_temp_dir() . '/aihelper-models-' . $user;
+        if (!is_dir($directory) && !mkdir($directory, permissions: 0o700) && !is_dir($directory)) {
+            return null;
+        }
+        if (is_link($directory) || fileowner($directory) !== $user || (fileperms($directory) & 0o077) !== 0) {
+            return null;
+        }
+        return $directory . '/' . $key . '.json';
+    }
+
+    /**
+     * Never treat an expired or rejected login like a temporary outage.
+     */
+    protected function catalogResponse(object $response): mixed
+    {
+        $status = $response->status ?? 0;
+        if (in_array($status, [401, 403], strict: true)) {
+            $this->model_catalog_status = 'unauthorized';
+            $this->models = [];
+            $path = $this->modelCatalogPath();
+            if ($path !== null && is_file($path)) {
+                unlink($path);
+            }
+            return null;
+        }
+        if ($status === 200 || ($status === 0 && str_starts_with((string) $this->url, 'file://'))) {
+            $result = $response->result ?? null;
+            if (($result->data ?? ($result->models ?? $result)) === []) {
+                $this->model_catalog_status = 'empty';
+            }
+            return $result;
+        }
+        if ($status >= 400 && $status < 500 && !in_array($status, [408, 429], strict: true)) {
+            $this->model_catalog_status = 'unavailable';
+        }
+        return null;
+    }
+
+    /**
+     * Keep model discovery separate from inference, API logs and live authentication probes.
+     */
+    protected function requestModelPage(string $url, ?array $headers = null): mixed
+    {
+        return $this->catalogResponse(
+            __::curl(
+                url: $url,
+                method: 'GET',
+                headers: $headers ?? ['Authorization' => 'Bearer ' . $this->api_key],
+                timeout: min(20, $this->timeout ?? 20),
+                follow_redirects: false
+            )
+        );
+    }
+
+    /**
+     * Read OpenAI-compatible inventories without assuming that every entry is a chat model.
+     */
+    protected function compatibleProviderModels(string $url): array
+    {
+        $result = $this->requestModelPage(rtrim($url, characters: '/') . '/models');
+        $models = [];
+        foreach ($result->data ?? [] as $model) {
+            $id = $model->id ?? '';
+            if (!is_string($id) || $id === '' || preg_match('/embed|rerank|moderation/i', $id)) {
+                continue;
+            }
+            $models[] = ['name' => $id] + $this->providerModelMetadata($model);
+        }
+        return $models;
+    }
+
+    /**
+     * Leave absent values unset so a partial upstream response cannot erase richer metadata.
+     */
+    protected function providerModelMetadata(object $model): array
+    {
+        $context =
+            $model->context_length ??
+            ($model->context_window ?? ($model->inputTokenLimit ?? ($model->max_input_tokens ?? null)));
+        $output =
+            $model->max_output_tokens ??
+            ($model->outputTokenLimit ?? ($model->top_provider->max_completion_tokens ?? ($model->max_tokens ?? null)));
+        $inputTypes = $model->architecture->input_modalities ?? ($model->input_modalities ?? null);
+        $outputTypes = $model->architecture->output_modalities ?? ($model->output_modalities ?? null);
+        $metadata = [];
+        if (is_numeric($context) && $context > 0) {
+            $metadata['context_length'] = (int) $context;
+        }
+        if (is_numeric($output) && $output > 0) {
+            $metadata['max_output_tokens'] = (int) $output;
+        }
+        if (is_array($inputTypes)) {
+            $metadata['supports_image_to_text'] = in_array('image', $inputTypes, strict: true);
+            $metadata['supports_audio_to_text'] = in_array('audio', $inputTypes, strict: true);
+        }
+        if (is_array($outputTypes)) {
+            $metadata['supports_text_to_image'] = in_array('image', $outputTypes, strict: true);
+            $metadata['supports_text_to_audio'] = in_array('audio', $outputTypes, strict: true);
+        }
+        if (is_array($model->supported_parameters ?? null)) {
+            $parameters = $model->supported_parameters;
+            $metadata['supported_parameters'] = $parameters;
+            $metadata['supports_temperature'] = in_array('temperature', $parameters, strict: true);
+            $metadata['supports_tools'] = in_array('tools', $parameters, strict: true);
+            $reasoning = array_intersect(['reasoning', 'reasoning_effort'], $parameters) !== [];
+            $metadata['supports_effort'] = $reasoning;
+            $metadata['efforts'] = $reasoning ? $this->getEffortValues() : [];
+        }
+        if (is_numeric($model->pricing->prompt ?? null) && is_numeric($model->pricing->completion ?? null)) {
+            $metadata['costs'] = [
+                'input' => (float) $model->pricing->prompt,
+                'input_cached' => is_numeric($model->pricing->input_cache_read ?? null)
+                    ? (float) $model->pricing->input_cache_read
+                    : null,
+                'output' => (float) $model->pricing->completion
+            ];
+            if (is_numeric($model->pricing->input_cache_write ?? null)) {
+                $metadata['costs']['input_cache_write'] = (float) $model->pricing->input_cache_write;
+            }
+        }
+        $levels = $model->effort->supported_levels ?? ($model->supportedEffortLevels ?? null);
+        $effort = $model->capabilities->effort ?? null;
+        if (isset($effort->supported)) {
+            $levels = array_filter(
+                $this->getEffortValues(),
+                static fn(string $level): bool => ($effort->{$level}->supported ?? false) === true
+            );
+        }
+        if (isset($model->capabilities->image_input->supported)) {
+            $metadata['supports_image_to_text'] = $model->capabilities->image_input->supported;
+        }
+        if (is_array($levels)) {
+            $metadata['efforts'] = array_values(array_intersect($this->getEffortValues(), $levels));
+            $metadata['supports_effort'] = $metadata['efforts'] !== [];
+        }
+        return $metadata;
+    }
+
+    /**
+     * Only cache native model rows; benchmark enrichment has its own credentials and lifetime.
+     */
+    protected function cachedProviderModels(): array
+    {
+        $this->model_catalog_status = 'unavailable';
+        if (!method_exists($this, 'fetchModelsFromProvider')) {
+            return [];
+        }
+        if ($this instanceof ai_test) {
+            $this->model_catalog_status = 'offline';
+            return $this->fetchModelsFromProvider();
+        }
+        $path = $this->modelCatalogPath();
+        $lock = $path !== null ? fopen($path . '.lock', mode: 'c') : false;
+        try {
+            $locked = $lock !== false && flock($lock, LOCK_EX);
+            $previous =
+                $locked && is_file($path) ? json_decode((string) file_get_contents($path), associative: true) : null;
+            $age = time() - (int) ($previous['time'] ?? 0);
+            $rows = $previous['models'] ?? [];
+            $usable = is_array($rows) && $rows !== [] && $age >= 0 && $age < self::MODEL_CATALOG_MAX_AGE;
+            if ($usable) {
+                foreach ($rows as $row) {
+                    if (!is_string($row['name'] ?? null) || trim($row['name']) === '') {
+                        $usable = false;
+                        break;
+                    }
+                }
+            }
+            if ($usable && $age < self::MODEL_CATALOG_TTL) {
+                $this->model_catalog_status = 'cached';
+                return $rows;
+            }
+            $this->model_catalog_status = 'fresh';
+            $models = $this->fetchModelsFromProvider();
+            if ($this->model_catalog_status === 'empty') {
+                if ($models === []) {
+                    $this->models = [];
+                    if ($locked && is_file($path)) {
+                        unlink($path);
+                    }
+                }
+                if ($models !== []) {
+                    $this->model_catalog_status = 'fresh';
+                }
+            }
+            if ($this->model_catalog_status !== 'fresh') {
+                return $models;
+            }
+            if ($models === []) {
+                if (!$this->is_harness && $usable) {
+                    $this->model_catalog_status = 'stale';
+                    return $rows;
+                }
+                $this->model_catalog_status = 'unavailable';
+                return [];
+            }
+            if ($locked && $path === $this->modelCatalogPath()) {
+                $data = json_encode(['time' => time(), 'models' => $models], JSON_PRESERVE_ZERO_FRACTION);
+                if ($data !== false && file_put_contents($path . '.tmp', $data) === strlen($data)) {
+                    rename($path . '.tmp', $path);
+                }
+            }
+            return $models;
+        } finally {
+            if ($lock !== false) {
+                fclose($lock);
+            }
+        }
+    }
+
     public function fetchModels(): array
     {
-        $raw = $this->fetchModelsFromModelsDev();
-        // merge models
-        if (method_exists($this, 'fetchModelsFromProvider')) {
-            $known = [];
-            foreach ($raw as $raw__value) {
-                if (isset($raw__value['name'])) {
-                    $known[$raw__value['name']] = true;
-                }
+        $defaults = get_class_vars(static::class);
+        $standardEndpoint =
+            rtrim((string) $this->url, characters: '/') === rtrim((string) $defaults['url'], characters: '/');
+        $anonymous = trim((string) $this->api_key) === '';
+        $requiresKey = in_array(
+            $this->name,
+            ['openai', 'anthropic', 'google', 'xai', 'deepseek', 'elevenlabs'],
+            strict: true
+        );
+        $native = $standardEndpoint && $requiresKey && $anonymous ? [] : $this->cachedProviderModels();
+        if (
+            $native === [] &&
+            (!$standardEndpoint || in_array($this->model_catalog_status, ['unauthorized', 'empty'], strict: true))
+        ) {
+            return [];
+        }
+        $public = $this instanceof ai_test ? [] : array_column($this->fetchModelsFromModelsDev(), null, 'name');
+        if ($native === []) {
+            $offline = $public !== [] ? array_values($public) : $defaults['models'];
+            if ($offline !== []) {
+                $this->model_catalog_status = 'offline';
             }
-            foreach ($this->fetchModelsFromProvider() as $provider__value) {
-                if (!isset($provider__value['name'])) {
-                    continue;
-                }
-                if (isset($known[$provider__value['name']])) {
-                    continue;
-                }
-                $raw[] = $provider__value;
+            return $this->normalizeAndEnrichModels($offline);
+        }
+
+        // Public inventories may also contain media models omitted by the chat endpoint.
+        $models = $standardEndpoint && $anonymous && $this->name === 'nvidia' ? $public : [];
+        foreach ($native as $row) {
+            $name = $row['name'] ?? '';
+            if ($name === '') {
+                continue;
+            }
+            $metadata = $public[$name] ?? [];
+            if ($metadata === [] && preg_match('/^(.+)-(?:\d{8}|\d{4}-\d{2}-\d{2})$/', $name, $match)) {
+                $metadata = $public[$match[1]] ?? [];
+                unset($metadata['default'], $metadata['test']);
+            }
+            if (isset($row['costs'], $metadata['costs'])) {
+                $row['costs'] =
+                    array_filter($row['costs'], static fn(mixed $rate): bool => $rate !== null) + $metadata['costs'];
+            }
+            $models[$name] = $row + $metadata;
+            if ($requiresKey || in_array($this->name, ['openrouter', 'nvidia'], strict: true)) {
+                $models[$name]['costs'] ??= ['input' => null, 'input_cached' => null, 'output' => null];
+            }
+            if (
+                $this->name === 'openai' &&
+                !isset($models[$name]['supports_effort']) &&
+                preg_match('/^(gpt-5|o1|o3|o4)(-|\.|$)/', $name)
+            ) {
+                $models[$name]['supports_effort'] = true;
+                $models[$name]['efforts'] = $this->getEffortValues();
             }
         }
-        $models = $this->normalizeAndEnrichModels($raw);
-        if (!empty($models)) {
-            return $models;
+        if ($models !== [] && !in_array(true, array_column($models, 'default'), strict: true)) {
+            $candidates = array_filter($models, static fn(array $model): bool => $model['supports_tools'] ?? true);
+            $chat =
+                $candidates ?:
+                array_filter(
+                    $models,
+                    static fn(array $model): bool => !($model['supports_text_to_image'] ?? false) &&
+                        !($model['supports_text_to_audio'] ?? false) &&
+                        !($model['supports_audio_to_text'] ?? false)
+                );
+            $first = array_key_first($chat ?: $models);
+            $models[$first]['default'] = true;
+            if (
+                isset($chat[$first]) &&
+                in_array(true, array_column($public, 'test'), strict: true) &&
+                !in_array(true, array_column($models, 'test'), strict: true)
+            ) {
+                $models[$first]['test'] = true;
+            }
         }
-        return $this->normalizeAndEnrichModels($this->models);
+        return $this->normalizeAndEnrichModels(array_values($models));
     }
 
     protected function normalizeAndEnrichModels(array $models): array
@@ -9862,95 +10190,31 @@ class ai_openai extends aihelper
     public function fetchModelsFromProvider(): array
     {
         $models = [];
-        $response = __::curl(
-            url: $this->url . '/models',
-            method: 'GET',
-            headers: [
-                'Authorization' => 'Bearer ' . $this->api_key
-            ],
-            timeout: $this->timeout
-        );
-        $this->log($response);
-        if (
-            __::x($response ?? null) &&
-            __::x($response?->result ?? null) &&
-            __::x($response?->result?->data ?? null) &&
-            is_array($response->result->data)
-        ) {
-            foreach ($response->result->data as $models__value) {
-                if (__::x($models__value?->id ?? null)) {
-                    $name = $models__value->id;
-                    if (strpos($name, '-preview') !== false) {
-                        continue;
-                    }
-                    // exclude dated gpt-image-2 variants (e.g. gpt-image-2-2026-04-21)
-                    if (strpos($name, 'gpt-image-2-') !== false) {
-                        continue;
-                    }
-                    if (
-                        in_array($name, [
-                            'chat-latest',
-                            'gpt-5-search-api',
-                            'gpt-5-search-api-2025-10-14',
-                            'o3-deep-research',
-                            'o3-deep-research-2025-06-26',
-                            'o4-mini-deep-research',
-                            'o4-mini-deep-research-2025-06-26',
-                            'gpt-realtime',
-                            'gpt-realtime-2',
-                            'gpt-realtime-2025-08-28',
-                            'gpt-realtime-1.5',
-                            'gpt-realtime-mini',
-                            'gpt-realtime-mini-2025-10-06',
-                            'gpt-realtime-mini-2025-12-15',
-                            'gpt-realtime-translate',
-                            'gpt-realtime-whisper',
-                            'gpt-audio',
-                            'gpt-audio-2025-08-28',
-                            'gpt-audio-1.5',
-                            'gpt-audio-mini',
-                            'gpt-audio-mini-2025-10-06',
-                            'gpt-audio-mini-2025-12-15',
-                            'gpt-4o-transcribe',
-                            'gpt-4o-transcribe-diarize',
-                            'gpt-4o-mini-transcribe',
-                            'gpt-4o-mini-transcribe-2025-03-20',
-                            'gpt-4o-mini-transcribe-2025-12-15',
-                            'gpt-4o-mini-tts-2025-03-20',
-                            'gpt-4o-mini-tts-2025-12-15',
-                            'gpt-3.5-turbo-instruct',
-                            'gpt-3.5-turbo-instruct-0914',
-                            'gpt-3.5-turbo-16k',
-                            'davinci-002',
-                            'babbage-002',
-                            'dall-e-3',
-                            'dall-e-2',
-                            'sora-2',
-                            'sora-2-pro',
-                            'text-embedding-3-small',
-                            'text-embedding-3-large',
-                            'text-embedding-ada-002',
-                            'omni-moderation-latest',
-                            'omni-moderation-2024-09-26',
-                            'tts-1-1106',
-                            'tts-1-hd-1106',
-                            'whisper-1'
-                        ])
-                    ) {
-                        continue;
-                    }
-                    $supports_effort = preg_match('/^(gpt-5|o1|o3|o4)(-|\.|$)/', strtolower($name)) === 1;
-                    $models[] = array_replace(
-                        [
-                            'name' => $name,
-                            'context_length' => 128000,
-                            'supports_effort' => $supports_effort,
-                            'efforts' => $supports_effort ? $this->getEffortValues() : []
-                        ],
-                        $this->openAiReleaseMetadata($name)
-                    );
-                }
+        $result = $this->requestModelPage(rtrim($this->url, characters: '/') . '/models');
+        foreach ($result->data ?? [] as $model) {
+            $name = $model->id ?? null;
+            if (
+                !is_string($name) ||
+                $name === '' ||
+                preg_match(
+                    '/embed|moderation|realtime|deep-research|search-api|^gpt-3\.5-turbo-instruct|^gpt-audio|^sora-|^(davinci|babbage)-/',
+                    $name
+                )
+            ) {
+                continue;
             }
+            $row = ['name' => $name] + $this->providerModelMetadata($model) + $this->openAiReleaseMetadata($name);
+            $media = match (true) {
+                str_starts_with($name, 'gpt-image'), str_starts_with($name, 'dall-e-') => 'supports_text_to_image',
+                str_contains($name, 'tts') => 'supports_text_to_audio',
+                str_contains($name, 'transcribe'), str_starts_with($name, 'whisper-') => 'supports_audio_to_text',
+                default => null
+            };
+            if ($media !== null) {
+                $row[$media] = true;
+                $row['supports_tools'] = false;
+            }
+            $models[] = $row;
         }
         return $models;
     }
@@ -10295,44 +10559,33 @@ class ai_anthropic extends aihelper
     public function fetchModelsFromProvider(): array
     {
         $models = [];
-        $response = __::curl(
-            url: $this->url . '/models?beta=true&limit=1000',
-            method: 'GET',
-            headers: [
-                'x-api-key' => $this->api_key,
-                'anthropic-version' => '2023-06-01'
-            ],
-            timeout: $this->timeout
-        );
-        $this->log($response);
-        if (__::x($response ?? null) && __::x($response?->result ?? null) && __::x($response?->result?->data ?? null)) {
-            foreach ($response->result->data as $data__value) {
-                if (__::x($data__value?->id ?? null)) {
-                    $name = $data__value->id;
-                    // replace [a-zA-Z]+-[0-9]-[0-9]{3,}$ with [a-zA-Z]+-[0-9]-0
-                    $name = preg_replace('/([a-zA-Z]+)-([0-9]+)-[0-9]{3,}$/', '$1-$2-0', $name);
-                    // replace [a-zA-Z]+-[0-9]-[0-9]-[0-9]+$ with [a-zA-Z]+-[0-9]-[0-9]$
-                    $name = preg_replace('/([a-zA-Z]+)-([0-9]+)-([0-9]+)-[0-9]+$/', '$1-$2-$3', $name);
-                    if (strpos($name, '-beta') !== false) {
-                        continue;
-                    }
-                    if (
-                        in_array($name, [
-                            'grok-4-0',
-                            'grok-2-image-1212',
-                            'grok-imagine-image-pro',
-                            'grok-imagine-video',
-                            'grok-imagine-video-1.5-preview',
-                            'grok-imagine-video-1.5-2026-05-30',
-                            'grok-2-vision-1212'
-                        ])
-                    ) {
-                        continue;
-                    }
-                    $models[] = ['name' => $name, 'context_length' => 128_000];
-                }
-            }
+        $url = rtrim($this->url ?? 'https://api.anthropic.com/v1', characters: '/');
+        if ($this->is_harness && !str_ends_with($url, '/v1')) {
+            $url .= '/v1';
         }
+        $headers = ['anthropic-version' => '2023-06-01', 'x-api-key' => $this->api_key];
+        if ($this->is_harness) {
+            $headers = ['anthropic-version' => '2023-06-01', 'Authorization' => 'Bearer ' . $this->api_key];
+        }
+        $page = '';
+        do {
+            $result = $this->requestModelPage($url . '/models?beta=true&limit=1000' . $page, $headers);
+            if (!is_array($result->data ?? null)) {
+                return [];
+            }
+            foreach ($result->data as $model) {
+                if (!is_string($model->id ?? null) || $model->id === '' || str_contains($model->id, '-beta')) {
+                    continue;
+                }
+                $models[] = ['name' => $model->id] + $this->providerModelMetadata($model);
+            }
+            $cursor = $result->last_id ?? null;
+            if (($result->has_more ?? false) && (!$cursor || isset($seen[$cursor]))) {
+                return [];
+            }
+            $seen[$cursor] = true;
+            $page = '&after_id=' . rawurlencode((string) $cursor);
+        } while ($result->has_more ?? false);
         return $models;
     }
 
@@ -10731,60 +10984,35 @@ class ai_google extends aihelper
     public function fetchModelsFromProvider(): array
     {
         $models = [];
-        $response = __::curl(
-            url: $this->url . '/models?key=' . $this->api_key,
-            method: 'GET',
-            headers: null,
-            timeout: $this->timeout
-        );
-        $this->log($response);
-        if (
-            __::x($response ?? null) &&
-            __::x($response?->result ?? null) &&
-            __::x($response?->result?->models ?? null) &&
-            is_array($response->result->models)
-        ) {
-            foreach ($response->result->models as $models__value) {
-                if (__::x($models__value?->name ?? null)) {
-                    $name = $models__value->name;
-                    $name = str_replace('models/', '', $name);
-                    if (strpos($name, '-exp') !== false) {
-                        continue;
-                    }
-                    if (strpos($name, '-preview') !== false) {
-                        continue;
-                    }
-                    if (
-                        in_array($name, [
-                            'gemini-2.5-flash-native-audio-latest',
-                            'gemini-2.0-flash',
-                            'gemini-2.0-flash-lite',
-                            'gemini-2.0-flash-001',
-                            'gemini-2.0-flash-lite-001',
-                            'gemini-embedding-001',
-                            'gemini-embedding-2',
-                            'aqa',
-                            'veo-2.0-generate-001',
-                            'veo-3.0-generate-001',
-                            'veo-3.0-fast-generate-001'
-                        ])
-                    ) {
-                        continue;
-                    }
-                    $entry = ['name' => $name, 'context_length' => 128000];
-                    if (!empty($models__value->inputTokenLimit)) {
-                        $entry['context_length'] = (int) $models__value->inputTokenLimit;
-                    }
-                    if (
-                        strpos($name, 'imagen') !== false ||
-                        (str_starts_with($name, 'gemini-') && str_contains($name, '-image'))
-                    ) {
-                        $entry['supports_text_to_image'] = true;
-                    }
-                    $models[] = $entry;
-                }
+        $page = '';
+        do {
+            $result = $this->requestModelPage(rtrim($this->url, characters: '/') . '/models?pageSize=1000' . $page, [
+                'x-goog-api-key' => $this->api_key
+            ]);
+            if (!is_array($result->models ?? null)) {
+                return [];
             }
-        }
+            foreach ($result->models as $model) {
+                $name = preg_replace('#^models/#', replacement: '', subject: (string) ($model->name ?? ''));
+                if ($name === '' || preg_match('/embed|^veo-|^aqa$/', $name)) {
+                    continue;
+                }
+                $entry = ['name' => $name] + $this->providerModelMetadata($model);
+                if (str_starts_with($name, 'imagen') || str_contains($name, '-image')) {
+                    $entry['supports_text_to_image'] = true;
+                }
+                if (str_contains($name, '-tts')) {
+                    $entry['supports_text_to_audio'] = true;
+                }
+                $models[] = $entry;
+            }
+            $cursor = $result->nextPageToken ?? '';
+            if (isset($seen[$cursor])) {
+                return [];
+            }
+            $seen[$cursor] = true;
+            $page = '&pageToken=' . rawurlencode($cursor);
+        } while ($cursor !== '');
         return $models;
     }
 
@@ -11042,6 +11270,11 @@ class ai_xai extends ai_anthropic
     public ?bool $supports_stream = false;
 
     public array $models = [];
+
+    public function fetchModelsFromProvider(): array
+    {
+        return $this->compatibleProviderModels($this->url);
+    }
 }
 
 /* compatible with the anthropic api */
@@ -11067,26 +11300,7 @@ class ai_deepseek extends ai_anthropic
 
     public function fetchModelsFromProvider(): array
     {
-        $models = [];
-        $response = __::curl(
-            url: str_replace('/anthropic', '', $this->url) . '/models?beta=true&limit=1000',
-            method: 'GET',
-            headers: [
-                'x-api-key' => $this->api_key,
-                'anthropic-version' => '2023-06-01'
-            ],
-            timeout: $this->timeout
-        );
-        $this->log($response);
-        if (__::x($response ?? null) && __::x($response?->result ?? null) && __::x($response?->result?->data ?? null)) {
-            foreach ($response->result->data as $data__value) {
-                if (__::x($data__value?->id ?? null)) {
-                    $name = $data__value->id;
-                    $models[] = ['name' => $name, 'context_length' => 128000];
-                }
-            }
-        }
-        return $models;
+        return $this->compatibleProviderModels(preg_replace('#/anthropic/?$#', replacement: '', subject: $this->url));
     }
 }
 
@@ -11117,53 +11331,24 @@ class ai_openrouter extends aihelper
         // enhance data
         $openrouter_open_weights_by_model = [];
         $models_dev_api = $this->fetchModelsDevApi();
-        if (__::x($models_dev_api?->openrouter?->models ?? null) && is_object($models_dev_api->openrouter->models)) {
+        if (__::x($models_dev_api?->openrouter->models ?? null) && is_object($models_dev_api->openrouter->models)) {
             foreach ((array) $models_dev_api->openrouter->models as $model_id => $model_data) {
                 $openrouter_open_weights_by_model[$model_id] = (bool) ($model_data->open_weights ?? false);
             }
         }
-        $response = __::curl(
-            url: $this->url . '/models',
-            method: 'GET',
-            headers: [
-                'Authorization' => 'Bearer ' . $this->api_key
-            ],
-            timeout: $this->timeout
-        );
-        $this->log($response);
-        if (
-            __::x($response ?? null) &&
-            __::x($response?->result ?? null) &&
-            __::x($response?->result?->data ?? null) &&
-            is_array($response->result->data)
-        ) {
-            foreach ($response->result->data as $models__value) {
-                if (__::x($models__value?->id ?? null)) {
+        $url = rtrim($this->url, characters: '/');
+        $filtered = $url === 'https://openrouter.ai/api/v1' && trim((string) $this->api_key) !== '';
+        $result = $this->requestModelPage($url . ($filtered ? '/models/user' : '/models'));
+        if (is_array($result->data ?? null)) {
+            foreach ($result->data as $models__value) {
+                if (__::x($models__value->id ?? null)) {
                     $model_id = (string) $models__value->id;
-                    $model_id_without_suffix = preg_replace('/:[a-z0-9_-]+$/i', '', $model_id) ?? $model_id;
+                    $model_id_without_suffix =
+                        preg_replace('/:[a-z0-9_-]+$/i', replacement: '', subject: $model_id) ?? $model_id;
                     $canonical_slug = (string) ($models__value->canonical_slug ?? '');
-                    $input_cost = (float) ($models__value->pricing->prompt ?? 0);
-                    $output_cost = (float) ($models__value->pricing->completion ?? 0);
-                    $supported_params =
-                        isset($models__value->supported_parameters) && is_array($models__value->supported_parameters)
-                            ? $models__value->supported_parameters
-                            : [];
-                    $models[] = [
+                    $models[] = $this->providerModelMetadata($models__value) + [
                         'name' => $model_id,
                         'owned_by' => (string) ($models__value->owned_by ?? ''),
-                        'context_length' => (int) ($models__value->context_length ?? 128000),
-                        'costs' => ['input' => $input_cost, 'input_cached' => $input_cost, 'output' => $output_cost],
-                        'supports_temperature' => in_array('temperature', $supported_params, true),
-                        'supports_tools' => in_array('tools', $supported_params, true),
-                        'supports_effort' =>
-                            in_array('reasoning', $supported_params, true) ||
-                            in_array('reasoning_effort', $supported_params, true),
-                        'efforts' =>
-                            in_array('reasoning', $supported_params, true) ||
-                            in_array('reasoning_effort', $supported_params, true)
-                                ? $this->getEffortValues()
-                                : [],
-                        'supported_parameters' => $supported_params,
                         'open_weights' =>
                             $openrouter_open_weights_by_model[$model_id] ??
                             ($openrouter_open_weights_by_model[$canonical_slug] ??
@@ -11174,11 +11359,9 @@ class ai_openrouter extends aihelper
                 }
             }
         }
-        if (!empty($models)) {
+        if ($models !== []) {
             // sort by name
-            usort($models, function ($a, $b) {
-                return $a['name'] <=> $b['name'];
-            });
+            usort($models, static fn($a, $b) => $a['name'] <=> $b['name']);
         }
         return $models;
     }
@@ -11192,6 +11375,7 @@ class ai_openrouter extends aihelper
                 headers: ['Authorization' => 'Bearer ' . $this->api_key],
                 timeout: 30
             );
+            $this->catalogResponse($response);
             return ($response->status ?? 0) >= 200 && ($response->status ?? 0) < 300;
         } catch (\Exception) {
             return false;
@@ -11622,33 +11806,20 @@ class ai_llamacpp extends ai_openrouter
     public function fetchModelsFromProvider(): array
     {
         $models = [];
-        $response = __::curl(
-            url: $this->url . '/models',
-            method: 'GET',
-            headers: [
-                'Authorization' => 'Bearer ' . $this->api_key
-            ],
-            timeout: $this->timeout
-        );
-        $this->log($response);
-        if (
-            __::x($response ?? null) &&
-            __::x($response?->result ?? null) &&
-            __::x($response?->result?->data ?? null) &&
-            is_array($response->result->data)
-        ) {
-            foreach ($response->result->data as $models__value) {
-                if (__::x($models__value?->id ?? null)) {
+        $result = $this->requestModelPage(rtrim($this->url, characters: '/') . '/models');
+        if (is_array($result->data ?? null)) {
+            foreach ($result->data as $models__value) {
+                if (__::x($models__value->id ?? null)) {
                     // n_ctx_train is the model's training ctx; at runtime
                     // llama.cpp divides the deployed n_ctx across n_parallel
                     // slots, so per-request budget is n_ctx/n_slots. halve as
                     // a conservative fallback when slot info is not exposed.
-                    $context_length = (int) (((int) ($models__value->meta->n_ctx_train ?? 32768)) / 2);
+                    $context_length = (int) (((int) ($models__value->meta->n_ctx_train ?? 32_768)) / 2);
                     $name = $models__value->id;
                     // strip split-shard suffix: "Model-0001-of-0004.gguf" → "Model"
-                    $name = preg_replace('/-\d{1,10}-of-\d{1,10}(\.gguf)$/i', '', $name);
+                    $name = preg_replace('/-\d{1,10}-of-\d{1,10}(\.gguf)$/i', replacement: '', subject: $name);
                     // completely remove .gguf
-                    $name = preg_replace('/\.gguf$/i', '', $name);
+                    $name = preg_replace('/\.gguf$/i', replacement: '', subject: $name);
                     $models[] = [
                         'name' => $name,
                         'context_length' => $context_length,
@@ -11659,10 +11830,8 @@ class ai_llamacpp extends ai_openrouter
                 }
             }
         }
-        if (!empty($models)) {
-            usort($models, function ($a, $b) {
-                return $a['name'] <=> $b['name'];
-            });
+        if ($models !== []) {
+            usort($models, static fn($a, $b) => $a['name'] <=> $b['name']);
             $models[0]['default'] = true;
             $models[0]['test'] = true;
         }
@@ -11678,6 +11847,7 @@ class ai_llamacpp extends ai_openrouter
                 headers: ['Authorization' => 'Bearer ' . $this->api_key],
                 timeout: 30
             );
+            $this->catalogResponse($response);
             return ($response->status ?? 0) >= 200 &&
                 ($response->status ?? 0) < 300 &&
                 __::x($response?->result->data ?? null);
@@ -11716,28 +11886,15 @@ class ai_lmstudio extends ai_openai
     public function fetchModelsFromProvider(): array
     {
         $models = [];
-        $response = __::curl(
-            url: rtrim(str_replace('/v1', '/api/v1', $this->url), '/') . '/models',
-            method: 'GET',
-            headers: [
-                'Authorization' => 'Bearer ' . $this->api_key
-            ],
-            timeout: $this->timeout
-        );
-        $this->log($response);
-        if (
-            __::x($response ?? null) &&
-            __::x($response?->result ?? null) &&
-            __::x($response?->result?->models ?? null) &&
-            is_array($response->result->models)
-        ) {
-            foreach ($response->result->models as $models__value) {
+        $result = $this->requestModelPage($this->modelsUrl());
+        if (is_array($result->models ?? null)) {
+            foreach ($result->models as $models__value) {
                 // only include llm models, skip embeddings and other types
                 if (!isset($models__value->type) || $models__value->type !== 'llm') {
                     continue;
                 }
-                if (__::x($models__value?->key ?? null)) {
-                    $context_length = (int) ($models__value->max_context_length ?? 32768);
+                if (__::x($models__value->key ?? null)) {
+                    $context_length = (int) ($models__value->max_context_length ?? 32_768);
                     $models[] = [
                         'name' => $models__value->key,
                         'context_length' => $context_length,
@@ -11749,20 +11906,14 @@ class ai_lmstudio extends ai_openai
             }
         }
         // fallback: OpenAI-compatible format (llama.cpp, etc.)
-        if (
-            empty($models) &&
-            __::x($response ?? null) &&
-            __::x($response?->result ?? null) &&
-            __::x($response?->result?->data ?? null) &&
-            is_array($response->result->data)
-        ) {
-            foreach ($response->result->data as $models__value) {
-                if (__::x($models__value?->id ?? null)) {
+        if ($models === [] && is_array($result->data ?? null)) {
+            foreach ($result->data as $models__value) {
+                if (__::x($models__value->id ?? null)) {
                     // n_ctx_train is the model's training ctx; at runtime
                     // llama.cpp divides the deployed n_ctx across n_parallel
                     // slots, so per-request budget is n_ctx/n_slots. halve as
                     // a conservative fallback when slot info is not exposed.
-                    $context_length = (int) (((int) ($models__value->meta->n_ctx_train ?? 32768)) / 2);
+                    $context_length = (int) (((int) ($models__value->meta->n_ctx_train ?? 32_768)) / 2);
                     $models[] = [
                         'name' => $models__value->id,
                         'context_length' => $context_length,
@@ -11773,58 +11924,44 @@ class ai_lmstudio extends ai_openai
                 }
             }
         }
-        if (!empty($models)) {
+        if ($models !== []) {
             // sort by name
-            usort($models, function ($a, $b) {
-                return $a['name'] <=> $b['name'];
-            });
+            usort($models, static fn($a, $b) => $a['name'] <=> $b['name']);
             $models[0]['default'] = true;
             $models[0]['test'] = true;
         }
         return $models;
     }
 
+    /**
+     * LM Studio serves management requests separately from its OpenAI-compatible endpoint.
+     */
+    private function modelsUrl(): string
+    {
+        $url = rtrim($this->url, characters: '/');
+        return preg_replace('#(?<!/api)/v1$#', replacement: '/api/v1', subject: $url) . '/models';
+    }
+
     protected function loadModel(?string $model): void
     {
-        if (empty($model)) {
+        if ($model === null || $model === '' || $this->model_catalog_status === 'unauthorized') {
             return;
         }
         // check via API whether the model is already loaded
-        $response = __::curl(
-            url: rtrim(str_replace('/v1', '/api/v1', $this->url), '/') . '/models',
-            method: 'GET',
-            headers: [
-                'Authorization' => 'Bearer ' . $this->api_key
-            ],
-            timeout: $this->timeout
-        );
-        $this->log($response);
-        // default context length; overridden by max_context_length from API if available
-        $context_length = 32768;
-        if (
-            __::x($response ?? null) &&
-            __::x($response?->result ?? null) &&
-            __::x($response?->result?->models ?? null) &&
-            is_array($response->result->models)
-        ) {
-            foreach ($response->result->models as $models__value) {
-                if (isset($models__value->key) && $models__value->key === $model) {
-                    if (!empty($models__value->loaded_instances)) {
-                        // model is already loaded, nothing to do
-                        return;
-                    }
-                    // use max_context_length from API, capped at 65536 to limit memory usage
-                    if (!empty($models__value->max_context_length)) {
-                        $context_length = min((int) $models__value->max_context_length, 65536);
-                    }
-                }
-            }
+        $result = $this->requestModelPage($this->modelsUrl());
+        if (!is_array($result->models ?? null)) {
+            return;
         }
+        $entry = array_column($result->models, null, 'key')[$model] ?? null;
+        if ($entry === null || ($entry->loaded_instances ?? []) !== []) {
+            return;
+        }
+        $contextLength = (int) ($entry->max_context_length ?? 0);
         $response = __::curl(
-            url: rtrim(str_replace('/v1', '/api/v1', $this->url), '/') . '/models/load',
+            url: $this->modelsUrl() . '/load',
             data: [
                 'model' => $model,
-                'context_length' => $context_length
+                'context_length' => $contextLength > 0 ? min($contextLength, 65_536) : 32_768
             ],
             method: 'POST',
             headers: [
@@ -11864,7 +12001,7 @@ class ai_nvidia extends ai_openrouter
 
     public function fetchModelsFromProvider(): array
     {
-        return $this->models;
+        return $this->compatibleProviderModels($this->url);
     }
 
     public function ping(): bool
@@ -11881,6 +12018,7 @@ class ai_nvidia extends ai_openrouter
                 headers: ['Authorization' => 'Bearer ' . $this->api_key],
                 timeout: 30
             );
+            $this->catalogResponse($response);
             return ($response->status ?? 0) >= 200 &&
                 ($response->status ?? 0) < 300 &&
                 __::x($response?->result->choices ?? null);
@@ -12014,71 +12152,39 @@ class ai_elevenlabs extends ai_openai
     public function fetchModelsFromProvider(): array
     {
         $models = [];
-        $response = __::curl(
-            url: $this->url . '/models',
-            method: 'GET',
-            headers: ['xi-api-key' => $this->api_key],
-            timeout: $this->timeout
-        );
-        $this->log($response);
-        $list = $response?->result ?? null;
-        if (!is_array($list)) {
-            $code = $response?->status ?? null;
-            $this->log(
-                '⚠️ elevenlabs fetchModelsFromProvider returned empty — HTTP ' .
-                    var_export($code, true) .
-                    ' (check api key / quota / connectivity)'
-            );
-            return $models;
+        $list = $this->requestModelPage(rtrim($this->url, characters: '/') . '/models', [
+            'xi-api-key' => $this->api_key
+        ]);
+        if (!is_array($list) || $list === []) {
+            return [];
         }
+        $known = array_column(get_class_vars(self::class)['models'], null, 'name');
         foreach ($list as $m) {
             $name = $m->model_id ?? null;
-            if (!is_string($name)) {
+            if (!is_string($name) || $name === '') {
                 continue;
             }
-            if (!($m->can_do_text_to_speech ?? false)) {
+            $speech = $m->can_do_text_to_speech ?? false;
+            $transcription = $m->can_do_speech_to_text ?? false;
+            if (!$speech && !$transcription) {
                 continue;
             }
-            $entry = ['name' => $name, 'context_length' => 128000];
-            foreach ($this->models as $defined) {
-                if (($defined['name'] ?? null) === $name) {
-                    $entry = array_merge($defined, ['name' => $name]);
-                    if (!isset($entry['context_length'])) {
-                        $entry['context_length'] = 128000;
-                    }
-                    break;
-                }
-            }
-            $models[] = $entry;
+            $models[$name] =
+                [
+                    'name' => $name,
+                    'supports_tools' => false,
+                    'supports_text_to_audio' => $speech,
+                    'supports_audio_to_text' => $transcription
+                ] +
+                ($known[$name] ?? []);
         }
-        // the /models endpoint only lists text-to-speech models — append
-        // statically-defined speech-to-text models (Scribe) so they stay
-        // discoverable and consistent with the static catalog.
-        foreach ($this->models as $defined) {
-            if (($defined['supports_audio_to_text'] ?? false) !== true) {
-                continue;
+        // Some accounts list TTS models only, even when transcription is enabled.
+        foreach ($known as $name => $model) {
+            if ($model['supports_audio_to_text']) {
+                $models[$name] ??= $model;
             }
-            $name = $defined['name'] ?? null;
-            if (!is_string($name)) {
-                continue;
-            }
-            $already = false;
-            foreach ($models as $existing) {
-                if (($existing['name'] ?? null) === $name) {
-                    $already = true;
-                    break;
-                }
-            }
-            if ($already) {
-                continue;
-            }
-            $entry = $defined;
-            if (!isset($entry['context_length'])) {
-                $entry['context_length'] = 128000;
-            }
-            $models[] = $entry;
         }
-        return $models;
+        return array_values($models);
     }
 
     public function ask(?string $prompt = null, mixed $files = null): array
@@ -12253,8 +12359,12 @@ final class ai_typesafe extends aihelper
     public function fetchModels(): array
     {
         $names = ['jev-latest', 'jev-preview', 'jev-1.13.0'];
-        foreach ($this->fetchModelsFromProvider() as $model) {
-            if (!in_array($model['name'], $names, true)) {
+        $native = $this->cachedProviderModels();
+        if ($native === [] && $this->model_catalog_status !== 'unauthorized') {
+            $this->model_catalog_status = 'offline';
+        }
+        foreach ($native as $model) {
+            if (!in_array($model['name'], $names, strict: true)) {
                 $names[] = $model['name'];
             }
         }
@@ -12262,7 +12372,7 @@ final class ai_typesafe extends aihelper
         foreach ($names as $name) {
             $models[] = [
                 'name' => $name,
-                'context_length' => 64000,
+                'context_length' => 64_000,
                 'costs' => ['input' => self::INPUT_TOKEN_COST, 'input_cached' => self::INPUT_TOKEN_COST, 'output' => 0],
                 'supports_temperature' => false,
                 'supports_tools' => false,
@@ -12285,12 +12395,12 @@ final class ai_typesafe extends aihelper
         if (trim($this->api_key ?? '') === '') {
             return [];
         }
-        $response = $this->makeApiCall();
-        if ($response->status !== 200 || !is_array($response->result->models ?? null)) {
+        $result = $this->catalogResponse($this->makeApiCall());
+        if (!is_array($result->models ?? null)) {
             return [];
         }
         $models = [];
-        foreach ($response->result->models as $model) {
+        foreach ($result->models as $model) {
             if (is_string($model->name ?? null) && $model->name !== '') {
                 $models[] = ['name' => $model->name];
             }
@@ -12894,33 +13004,48 @@ class ai_cliproxyapi extends ai_openrouter
     public function fetchModelsFromProvider(): array
     {
         $models = parent::fetchModelsFromProvider();
+        $catalogs = [];
         foreach ($models as $model_key => $model) {
             if (($model['owned_by'] ?? null) === 'antigravity' && !str_starts_with((string) $model['name'], 'gemini')) {
                 unset($models[$model_key]);
                 continue;
             }
-            $models[$model_key]['supports_tools'] = true;
+            $models[$model_key] += $this->openAiReleaseMetadata($model['name']);
+            $owner = match ($model['owned_by'] ?? '') {
+                'codex' => 'openai',
+                'claude' => 'anthropic',
+                'gemini', 'antigravity' => 'google',
+                default => $model['owned_by'] ?? ''
+            };
+            if ($owner !== '') {
+                $catalogs[$owner] ??= array_column($this->fetchModelsDevProvider($owner), null, 'name');
+                $metadata = $catalogs[$owner][$model['name']] ?? [];
+                unset($metadata['default'], $metadata['test']);
+                $models[$model_key] += $metadata;
+            }
+            $models[$model_key]['supports_tools'] ??= true;
             // anthropic models reject `temperature`
-            $models[$model_key]['supports_temperature'] = !str_starts_with((string) $model['name'], 'claude');
+            if (str_starts_with((string) $model['name'], 'claude')) {
+                $models[$model_key]['supports_temperature'] = false;
+            }
             // the gateway serves the image endpoint of the subscription account
             if (str_starts_with((string) $model['name'], 'gpt-image')) {
                 $models[$model_key]['supports_text_to_image'] = true;
                 $models[$model_key]['supports_tools'] = false;
             }
-            if (in_array($model['name'], ['gpt-6.1-sol', 'gpt-6-astra'], true)) {
-                $models[$model_key]['context_length'] = 1050000;
-                $models[$model_key]['max_output_tokens'] = 128000;
-                $models[$model_key]['costs'] = ['input' => 0.00001, 'input_cached' => 0.000001, 'output' => 0.00005];
+            if (in_array($model['name'], ['gpt-6.1-sol', 'gpt-6-astra'], strict: true)) {
+                $models[$model_key]['context_length'] = 1_050_000;
+                $models[$model_key]['max_output_tokens'] = 128_000;
+                $models[$model_key]['costs'] = ['input' => 0.000_01, 'input_cached' => 0.000_001, 'output' => 0.000_05];
                 $models[$model_key]['supports_image_to_text'] = true;
                 $models[$model_key]['supports_temperature'] = false;
                 $models[$model_key]['supports_effort'] = true;
                 $models[$model_key]['efforts'] = ['low', 'medium', 'high', 'xhigh', 'max'];
             }
-            if (str_starts_with((string) $model['name'], 'gpt-5')) {
+            if (!isset($models[$model_key]['supports_effort']) && str_starts_with((string) $model['name'], 'gpt-5')) {
                 $models[$model_key]['supports_effort'] = true;
                 $models[$model_key]['efforts'] = $this->getEffortValues();
             }
-            $models[$model_key] = array_replace($models[$model_key], $this->openAiReleaseMetadata($model['name']));
         }
         return $models;
     }
@@ -12943,6 +13068,7 @@ class ai_cliproxyapi extends ai_openrouter
                 headers: ['Authorization' => 'Bearer ' . $this->api_key],
                 timeout: 30
             );
+            $this->catalogResponse($response);
             return ($response->status ?? 0) >= 200 && ($response->status ?? 0) < 300;
         } catch (\Exception) {
             return false;
@@ -13457,6 +13583,19 @@ trait HarnessSteering
 abstract class ai_harness extends ai_anthropic
 {
     use HarnessProcess, HarnessEvents, HarnessSteering;
+    use ProfileModelCatalog;
+
+    private const MODEL_CATALOG_FILES = [
+        'claude' => ['.credentials.json', 'settings.json'],
+        'codex' => ['auth.json', 'config.toml'],
+        'opencode' => ['auth.json'],
+        'antigravity' => [
+            'antigravity-oauth-token',
+            HarnessStore::ANTIGRAVITY_UNIFIED,
+            HarnessStore::ANTIGRAVITY_UNIFIED . '-session'
+        ]
+    ];
+
     protected const STOP_GRACE_SECONDS = 10;
 
     protected bool $harness_empty_response_allowed = false;
@@ -13611,7 +13750,73 @@ abstract class ai_harness extends ai_anthropic
 
     public function fetchModelsFromProvider(): array
     {
-        return $this->models;
+        $claude = $this instanceof ai_claudecode;
+        $fallback = get_class_vars(static::class)['models'];
+        $tool = $this->binaryName();
+        $custom = $claude && ($this->api_key !== null || $this->url !== null);
+        $rows = [];
+        if ($custom) {
+            $rows = parent::fetchModelsFromProvider();
+        }
+        if (!$custom && $this->resolveBinary() !== null) {
+            try {
+                $home = $this->harnessAuthStore($tool) ?? rtrim($this->userHome(), characters: '/') . '/.' . $tool;
+                $output = $this->probeCliProfile(
+                    $tool . '-models',
+                    $home,
+                    $home . ($claude ? '/.credentials.json' : '/auth.json')
+                );
+            } catch (\RuntimeException) {
+                $output = null;
+            }
+            $listing = json_decode((string) $output)->models ?? [];
+            if ($claude) {
+                foreach (explode("\n", (string) $output) as $line) {
+                    $event = json_decode($line);
+                    if (($event->response->request_id ?? null) === 'catalog') {
+                        $listing = $event->response->response->models ?? [];
+                        break;
+                    }
+                }
+            }
+            foreach ($listing as $item) {
+                $id = $claude ? $item->resolvedModel ?? ($item->value ?? null) : $item->slug ?? null;
+                if (!is_string($id) || $id === '' || $id === 'default' || ($item->visibility ?? 'list') !== 'list') {
+                    continue;
+                }
+                $row = ['name' => $id, 'supports_temperature' => false] + $this->providerModelMetadata($item);
+                if (isset($item->supported_reasoning_levels)) {
+                    $row['efforts'] = array_values(
+                        array_intersect(
+                            $this->getEffortValues(),
+                            array_column($item->supported_reasoning_levels, 'effort')
+                        )
+                    );
+                    $row['supports_effort'] = $row['efforts'] !== [];
+                }
+                $rows[] = $row;
+            }
+        }
+        if ($rows === []) {
+            if ($custom) {
+                return [];
+            }
+            $this->model_catalog_status = 'offline';
+            return $fallback;
+        }
+        $known = array_column($fallback, null, 'name');
+        $public = array_column($this->fetchModelsDevProvider($claude ? 'anthropic' : 'openai'), null, 'name');
+        $models = $custom || $this->cli_auth_home !== null ? [] : $known;
+        foreach ($rows as $row) {
+            $name = $row['name'];
+            $metadata = $public[$name] ?? [];
+            unset($metadata['default'], $metadata['test']);
+            $models[$name] = $row + ($known[$name] ?? []) + $metadata;
+        }
+        if (!in_array(true, array_column($models, 'default'), strict: true)) {
+            $models[array_key_first($models)]['default'] = true;
+        }
+        return array_values($models);
     }
 
     public function ping(): bool
@@ -17501,11 +17706,133 @@ class ai_codex extends ai_harness
 trait ProfileModelCatalog
 {
     /**
+     * Expand only known profile roots on the remote host, never caller-supplied path components.
+     */
+    private function remoteCatalogPath(string $file): string
+    {
+        $roots = [
+            '$HOME/.local/share/' => '"${XDG_DATA_HOME:-$HOME/.local/share}"/',
+            '$HOME/.config/' => '"${XDG_CONFIG_HOME:-$HOME/.config}"/',
+            '$HOME/' => '"$HOME"/'
+        ];
+        foreach ($roots as $prefix => $root) {
+            if (str_starts_with($file, $prefix)) {
+                return $root . escapeshellarg(substr($file, strlen($prefix)));
+            }
+        }
+        return escapeshellarg($file);
+    }
+
+    /**
+     * A login change in the same profile must also invalidate the old catalog.
+     */
+    protected function modelCatalogKey(): ?string
+    {
+        $scope = [parent::modelCatalogKey()];
+        $remote = $this->isRemote();
+        $home = $remote ? '$HOME' : (getenv('HOME') ?: '/root');
+        $tool = $this->name === 'claudecode' ? 'claude' : $this->name;
+        $profile = $this->harnessAuthStore($tool);
+        $environment = $remote ? [] : getenv();
+        $directory = match ($tool) {
+            'antigravity' => ($profile ?? $home) . '/.gemini/antigravity-cli',
+            'opencode' => ($profile !== null
+                ? $profile . '/data'
+                : $environment['XDG_DATA_HOME'] ?? $home . '/.local/share') . '/opencode',
+            default => $profile ?? $home . '/.' . $tool
+        };
+        $files = array_map(
+            static fn(string $name): string => $directory . '/' . $name,
+            self::MODEL_CATALOG_FILES[$tool] ?? ['auth.json']
+        );
+        $database = null;
+        if ($tool === 'opencode') {
+            $database =
+                $profile === null && isset($environment['OPENCODE_DB'])
+                    ? $environment['OPENCODE_DB']
+                    : $directory . '/opencode.db';
+            $config = $profile !== null ? $profile . '/config' : $environment['XDG_CONFIG_HOME'] ?? null;
+            $config = ($config ?: $home . '/.config') . '/opencode/opencode.json';
+            $files[] = $config;
+            $files[] = $config . 'c';
+            if ($profile === null && ($environment['OPENCODE_CONFIG'] ?? '') !== '') {
+                $files[] = $environment['OPENCODE_CONFIG'];
+            }
+        }
+        $scope[] = [$this->isolate_harness_config, $this->isolate_harness_config ? null : $this->workdir];
+        $scope[] = $files;
+        if ($remote) {
+            $command =
+                'for file in ' .
+                implode(' ', array_map($this->remoteCatalogPath(...), $files)) .
+                ($tool === 'opencode' && $profile === null ? ' "${OPENCODE_CONFIG:-}"' : '') .
+                '; do if [ -f "$file" ]; then sha256sum < "$file" || exit 1; else echo missing; fi; done';
+            if ($database !== null) {
+                $command .=
+                    '; db=' .
+                    $this->remoteCatalogPath($database) .
+                    ($profile === null ? '; db="${OPENCODE_DB:-$db}"' : '') .
+                    '; for db in "$db" "$db-wal"' .
+                    '; do if [ -f "$db" ]; then stat -c "%i:%s:%y" "$db"; fi; done';
+            }
+            $command .=
+                '; env -0 | grep -zE "^[^=]*(_API_KEY|_AUTH_TOKEN|_BASE_URL|_HOME|_AGENT_DIR|_DB|OPENCODE_CONFIG(_CONTENT)?)=" | sort -z | sha256sum';
+            try {
+                $scope[] = $this->captureRemoteCommand($command, '', 'identify model profile');
+            } catch (\RuntimeException) {
+                return null;
+            }
+        }
+        if (!$remote) {
+            $environment = array_filter(
+                $environment,
+                static fn(string $key): bool => preg_match(
+                    '/(_API_KEY|_AUTH_TOKEN|_BASE_URL|^OPENCODE_CONFIG_CONTENT|^OPENCODE_DB)$/',
+                    $key
+                ) === 1,
+                ARRAY_FILTER_USE_KEY
+            );
+            ksort($environment);
+            $scope[] = $environment;
+            foreach ($files as $file) {
+                clearstatcache(true, $file);
+                $digest = is_file($file) ? hash_file('sha256', $file) : null;
+                if ($digest === false) {
+                    return null;
+                }
+                $scope[] = $digest;
+            }
+            if ($database !== null) {
+                foreach ([$database, $database . '-wal'] as $file) {
+                    clearstatcache(true, $file);
+                    $scope[] = is_file($file) ? [fileinode($file), filesize($file), filemtime($file)] : null;
+                }
+            }
+        }
+        return hash('sha256', serialize($scope));
+    }
+
+    /**
      * Only the active CLI profile determines which models can be selected.
      */
     public function fetchModels(): array
     {
-        return $this->normalizeAndEnrichModels($this->fetchModelsFromProvider());
+        $models = $this->cachedProviderModels();
+        if ($this instanceof ai_antigravity) {
+            $this->modelLabels = array_column($models, 'native_label', 'name');
+        }
+        if ($this instanceof ai_antigravity) {
+            $catalogs = [];
+            foreach ($models as $index => $model) {
+                $id = $model['name'];
+                $provider = str_starts_with($id, 'claude-') ? 'anthropic' : 'google';
+                $catalogs[$provider] ??= array_column($this->fetchModelsDevProvider($provider), null, 'name');
+                $metadata = $catalogs[$provider][$id] ?? [];
+                unset($metadata['default'], $metadata['test']);
+                $models[$index] = array_filter($model, static fn(mixed $value): bool => $value !== null) + $metadata;
+            }
+        }
+        return $this->normalizeAndEnrichModels($models);
     }
 
     /**
@@ -17513,13 +17840,21 @@ trait ProfileModelCatalog
      */
     public function setCliStorage(?string $cli_session_home, ?string $cli_auth_home): static
     {
-        $previous = $this->cli_auth_home;
+        $previous = [$this->cli_session_home, $this->cli_auth_home];
         parent::setCliStorage($cli_session_home, $cli_auth_home);
-        if ($this->session_id !== null && $this->cli_auth_home !== $previous) {
-            $this->models = $this->fetchModels();
-            if ($this->uses_default_model) {
-                $this->model = $this->getDefaultModel();
+        if ($this->session_id === null) {
+            return $this;
+        }
+        if ($previous !== [$this->cli_session_home, $this->cli_auth_home]) {
+            $this->harness_store = null;
+            if ($this instanceof ai_codex) {
+                $this->native_codex_home = null;
+                $this->shared_codex_home = null;
             }
+        }
+        $this->models = $this->fetchModels();
+        if ($this->uses_default_model) {
+            $this->model = $this->getDefaultModel();
         }
         return $this;
     }
@@ -17770,8 +18105,6 @@ abstract class ai_bridge_harness extends ai_harness
 
 class ai_opencode extends ai_bridge_harness
 {
-    use ProfileModelCatalog;
-
     private const PROVIDER_KEY_VARIABLES = [
         'opencode-go' => 'OPENCODE_API_KEY',
         'synthetic' => 'SYNTHETIC_API_KEY',
@@ -18444,9 +18777,16 @@ class ai_opencode extends ai_bridge_harness
         }
         $providers = $snapshot['keys'];
         if ($providers === []) {
-            return $this->harnessAuthStore('opencode') === null && !$this->isRemote() && !getenv('SYNTHETIC_API_KEY')
-                ? get_class_vars(self::class)['models']
-                : [];
+            if ($this->harnessAuthStore('opencode') !== null || $this->isRemote() || getenv('SYNTHETIC_API_KEY')) {
+                return [];
+            }
+            $this->model_catalog_status = 'offline';
+            $offline = array_column(get_class_vars(self::class)['models'], null, 'name');
+            foreach ($this->fetchModelsDevProvider('opencode-go') as $model) {
+                $id = 'opencode-go/' . $model['name'];
+                $offline[$id] ??= ['name' => $id, 'default' => false, 'test' => false] + $model;
+            }
+            return array_values($offline);
         }
         $metadata = [];
         foreach (array_keys($providers) as $provider) {
@@ -18454,6 +18794,51 @@ class ai_opencode extends ai_bridge_harness
                 $metadata[$provider] = array_column($this->fetchModelsDevProvider($provider), null, 'name');
             }
         }
+        $this->applyOpenCodeMetadata($snapshot, $metadata);
+        $offline = array_column(get_class_vars(self::class)['models'], null, 'name');
+        $models = [];
+        foreach ($snapshot['ids'] as $id) {
+            $id = trim($id);
+            [$provider, $name] = array_pad(explode('/', $id, limit: 2), length: 2, value: '');
+            if (
+                !isset($providers[$provider]) ||
+                $name === '' ||
+                preg_match('/\s/', $name) === 1
+            ) {
+                continue;
+            }
+            if ($provider === 'openrouter' && !isset($metadata[$provider][$name])) {
+                continue;
+            }
+            $model = $metadata[$provider][$name] ?? ($offline[$id] ?? []);
+            $model['name'] = $id;
+            $model['default'] = false;
+            $model['test'] = false;
+            $models[$id] = $model;
+        }
+        if ($models !== []) {
+            $existing = array_filter(
+                array_keys($models),
+                static fn(string $id): bool => !str_starts_with($id, 'openrouter/')
+            );
+            $default = $snapshot['default'] ?? null;
+            if ($default === null || !isset($models[$default])) {
+                $default = array_key_first($models);
+            }
+            if ($existing !== []) {
+                $default = isset($models['opencode-go/kimi-k3']) ? 'opencode-go/kimi-k3' : reset($existing);
+            }
+            $models[$default]['default'] = true;
+            $models[$default]['test'] = true;
+        }
+        return array_values($models);
+    }
+
+    /**
+     * Prefer native capabilities and prices over public catalog defaults.
+     */
+    private function applyOpenCodeMetadata(array $snapshot, array &$metadata): void
+    {
         foreach ($snapshot['models'] as $native) {
             $capabilities = $native['capabilities'] ?? [];
             $input = is_array($capabilities['input'] ?? null) ? $capabilities['input'] : [];
@@ -18513,36 +18898,6 @@ class ai_opencode extends ai_bridge_harness
                 'effort_variants' => $effortVariants
             ];
         }
-        $models = [];
-        foreach ($snapshot['ids'] as $id) {
-            $id = trim($id);
-            [$provider, $name] = array_pad(explode('/', $id, limit: 2), length: 2, value: '');
-            if (!isset($providers[$provider]) || $name === '' || preg_match('/\s/', $name) === 1) {
-                continue;
-            }
-            if ($provider === 'openrouter' && !isset($metadata[$provider][$name])) {
-                continue;
-            }
-            $model = $metadata[$provider][$name] ?? [];
-            $model['name'] = $id;
-            $model['default'] = $model['test'] = false;
-            $models[$id] = $model;
-        }
-        if ($models !== []) {
-            $existing = array_filter(
-                array_keys($models),
-                static fn(string $id): bool => !str_starts_with($id, 'openrouter/')
-            );
-            $default = $snapshot['default'] ?? null;
-            if ($default === null || !isset($models[$default])) {
-                $default = array_key_first($models);
-            }
-            if ($existing !== []) {
-                $default = isset($models['opencode-go/kimi-k3']) ? 'opencode-go/kimi-k3' : reset($existing);
-            }
-            $models[$default]['default'] = $models[$default]['test'] = true;
-        }
-        return array_values($models);
     }
 
     /**
@@ -19528,8 +19883,6 @@ trait HarnessBridgeEvents
 
 class ai_antigravity extends ai_harness
 {
-    use ProfileModelCatalog;
-
     /**
      * Map Antigravity session and turn events without exposing the step bookkeeping.
      */
@@ -19635,15 +19988,16 @@ class ai_antigravity extends ai_harness
         }
 
         $models = [];
-        foreach ($variants as $id => $available) {
+        foreach ($variants as $modelKey => $available) {
             $efforts = array_values(array_intersect($levels, array_keys($available)));
-            $id = (string) $id;
+            $id = strval($modelKey);
             $gemini = str_starts_with($id, 'gemini-');
             $claude = str_starts_with($id, 'claude-');
             $models[] =
                 [
                     'name' => $id,
                     'default' => $models === [],
+                    'native_label' => $this->modelLabels[$id],
                     'supports_temperature' => false,
                     'supports_image_to_text' => $gemini || $claude,
                     'supports_effort' => $efforts !== [],
