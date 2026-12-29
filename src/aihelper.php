@@ -161,7 +161,8 @@ abstract class aihelper
         'codex' => ai_codex::class,
         'opencode' => ai_opencode::class,
         'antigravity' => ai_antigravity::class,
-        'pi' => ai_pi::class
+        'pi' => ai_pi::class,
+        'hermes' => ai_hermes::class
     ];
 
     public ?string $harness = null;
@@ -275,6 +276,7 @@ abstract class aihelper
         ?string &$harnessProvider
     ): bool {
         if ($harness !== null) {
+            $harness = $harness === 'hermes-agent' ? 'hermes' : $harness;
             $fixedProvider = match ($harness) {
                 'claudecode' => 'anthropic',
                 'codex' => 'openai',
@@ -2590,6 +2592,7 @@ abstract class aihelper
         self::appendClaudeRequests($session_homes, $min_mtime, $in_range, $make_local, $requests);
         self::appendCodexRequests($session_homes, $min_mtime, $in_range, $make_local, $requests);
         self::appendPiRequests($session_homes, $min_mtime, $in_range, $make_local, $requests);
+        self::appendHermesRequests($session_homes, $in_range, $make_local, $requests);
         self::appendOpenCodeRequests(
             $session_homes,
             $date_from_time,
@@ -3389,6 +3392,63 @@ abstract class aihelper
     }
 
     /**
+     * Avoid attributing a session total to a partial date range.
+     */
+    private static function appendHermesRequests(
+        array $session_homes,
+        \Closure $in_range,
+        \Closure $make_local,
+        array &$requests
+    ): void {
+        // Hermes records totals per session, route and task, not individual inference timestamps.
+        $hermesDatabases = array_merge(
+            [(getenv('HERMES_HOME') ?: (getenv('HOME') ?: '/root') . '/.hermes') . '/state.db'],
+            array_map(static fn(string $home): string => $home . '/hermes/state.db', $session_homes)
+        );
+        foreach (array_unique(array_filter(array_map('realpath', $hermesDatabases))) as $database) {
+            try {
+                $connection = new \PDO('sqlite:' . $database);
+                $connection->exec('PRAGMA query_only = ON');
+                $rows = $connection->query(
+                    'SELECT u.*, s.cwd FROM session_model_usage u JOIN sessions s ON s.id = u.session_id
+             WHERE u.api_call_count > 0 ORDER BY u.last_seen DESC'
+                );
+                foreach ($rows as $row) {
+                    if (!$in_range((float) $row['last_seen']) || !$in_range((float) $row['first_seen'])) {
+                        continue;
+                    }
+                    $request = $make_local(
+                        $database,
+                        date(\DateTimeInterface::ATOM, (int) $row['last_seen']),
+                        ltrim($row['billing_provider'] . '/' . $row['model'], characters: '/'),
+                        [
+                            'input_tokens' => (int) $row['input_tokens'],
+                            'output_tokens' => (int) $row['output_tokens'],
+                            'cache_read_input_tokens' => (int) $row['cache_read_tokens'],
+                            'cache_creation_input_tokens' => (int) $row['cache_write_tokens'],
+                            'reasoning_tokens' => (int) $row['reasoning_tokens'],
+                            'costs' => $row['actual_cost_usd'] ?? $row['estimated_cost_usd']
+                        ],
+                        source: 'hermes',
+                        user_prompt: null,
+                        cwd: $row['cwd']
+                    );
+                    $request['file'] = null;
+                    $request['session_id'] = $row['session_id'];
+                    $request['native_provider'] = $row['billing_provider'];
+                    $request['native_model_id'] = $row['model'];
+                    $request['calls'] = (int) $row['api_call_count'];
+                    $request['group_key'] .= '|' . $row['session_id'];
+                    $request['usage_scope'] = 'session_model';
+                    $requests[] = $request;
+                }
+            } catch (\PDOException) {
+                continue;
+            }
+        }
+    }
+
+    /**
      * Account for the two native message schemas.
      */
     private static function openCodeUsageQuery(
@@ -3720,7 +3780,7 @@ abstract class aihelper
             foreach ($requests as $row) {
                 $perModel =
                     ($row['native_provider'] ?? null) === 'openrouter' ||
-                ($row['source'] ?? null) === 'pi';
+                    in_array($row['source'] ?? null, ['pi', 'hermes'], strict: true);
                 $key = $row['group_key'] ?? '';
                 if (($row['project'] ?? '') !== '') {
                     $key = ($row['source'] ?? 'proxy') . '|project:' . $row['project'];
@@ -13720,6 +13780,7 @@ abstract class ai_harness extends ai_anthropic
         'claude' => ['.credentials.json', 'settings.json'],
         'codex' => ['auth.json', 'config.toml'],
         'pi' => ['auth.json', 'settings.json', 'models.json'],
+        'hermes' => ['auth.json', '.env', 'config.yaml'],
         'opencode' => ['auth.json'],
         'antigravity' => [
             'antigravity-oauth-token',
@@ -17844,6 +17905,7 @@ trait ProfileModelCatalog
     {
         $roots = [
             '$HOME/.pi/agent/' => '"${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"/',
+            '$HOME/.hermes/' => '"${HERMES_HOME:-$HOME/.hermes}"/',
             '$HOME/.local/share/' => '"${XDG_DATA_HOME:-$HOME/.local/share}"/',
             '$HOME/.config/' => '"${XDG_CONFIG_HOME:-$HOME/.config}"/',
             '$HOME/' => '"$HOME"/'
@@ -17871,6 +17933,7 @@ trait ProfileModelCatalog
         $directory = match ($tool) {
             'antigravity' => ($profile ?? $home) . '/.gemini/antigravity-cli',
             'pi' => $profile ?? ($environment['PI_CODING_AGENT_DIR'] ?? $home . '/.pi/agent'),
+            'hermes' => $profile ?? ($environment['HERMES_HOME'] ?? $home . '/.hermes'),
             'opencode' => ($profile !== null
                 ? $profile . '/data'
                 : $environment['XDG_DATA_HOME'] ?? $home . '/.local/share') . '/opencode',
@@ -20223,6 +20286,51 @@ final class ai_pi extends ai_sdk_harness
     protected const RUNNER = 'pi.mjs';
     protected const STDIN_ARGS = ['--input-type=module', '-'];
     protected const LAUNCHER = 'binary=$(command -v pi) || exit 127; exec node "$@" "$binary"';
+}
+
+final class ai_hermes extends ai_sdk_harness
+{
+    public ?string $name = 'hermes';
+    public ?string $title = 'Hermes Agent';
+    public ?string $provider = 'Hermes Agent';
+    protected const RUNNER = 'hermes.py';
+    protected const STDIN_ARGS = ['-'];
+    protected const LAUNCHER =
+        'binary=$(command -v hermes) || exit 127; ' .
+        'python="$(dirname "$(realpath "$binary")")/python"; ' .
+        '[ -x "$python" ] || python="$HOME/.hermes/hermes-agent/venv/bin/python"; ' .
+        'exec "$python" -I -u "$@"';
+
+    /**
+     * Read independent cron replies only for an explicitly identified owner session.
+     */
+    public function getHermesAutomationTurns(): ?array
+    {
+        if ($this->cli_session_id === null) {
+            return null;
+        }
+        return $this->readNativeData([
+            'profile' => $this->harnessStore('hermes') ?? $this->harnessAuthStore('hermes'),
+            'session' => $this->cli_session_id,
+            'directory' => $this->workspace()
+        ]);
+    }
+
+    protected function harnessEnvironmentOverrides(): array
+    {
+        $store = $this->harnessStore('hermes');
+        $profile = $this->harnessAuthStore('hermes');
+        if ($store !== null && $profile !== null && $store !== $profile) {
+            $this->prepareHarnessStore(
+                [$store, $profile],
+                [
+                    $store . '/auth.json' => $profile . '/auth.json',
+                    $store . '/.env' => $profile . '/.env'
+                ]
+            );
+        }
+        return parent::harnessEnvironmentOverrides();
+    }
 }
 
 class ai_antigravity extends ai_harness
