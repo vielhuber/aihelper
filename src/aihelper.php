@@ -163,6 +163,8 @@ abstract class aihelper
         'antigravity' => ai_antigravity::class
     ];
 
+    public ?string $harness = null;
+    protected ?string $harness_provider = null;
     public ?string $provider = null;
     public ?string $title = null;
     public ?string $name = null;
@@ -202,8 +204,13 @@ abstract class aihelper
         bool $cli_native_memory = true,
         ?callable $abort_callback = null,
         ?string $cli_session_home = null,
-        ?string $cli_auth_home = null
+        ?string $cli_auth_home = null,
+        ?string $harness = null
     ): ?self {
+        $harnessProvider = null;
+        if (!self::selectHarness($harness, $provider, $model, $harnessProvider)) {
+            return null;
+        }
         if ($provider === 'typesafe') {
             if (($max_tries ?? 3) < 1 || ($timeout ?? 300) < 1) {
                 throw new \InvalidArgumentException('max_tries and timeout must be positive.');
@@ -224,6 +231,7 @@ abstract class aihelper
         }
         $native = isset(self::HARNESSES[$provider]);
         return new $class(
+            harness_provider: $harnessProvider,
             model: $model,
             effort: $effort,
             temperature: $temperature,
@@ -256,6 +264,41 @@ abstract class aihelper
         );
     }
 
+    /**
+     * Keep the provider prefix for harnesses with multiple backends.
+     */
+    private static function selectHarness(
+        ?string $harness,
+        string &$provider,
+        ?string &$model,
+        ?string &$harnessProvider
+    ): bool {
+        if ($harness !== null) {
+            $fixedProvider = match ($harness) {
+                'claudecode' => 'anthropic',
+                'codex' => 'openai',
+                'antigravity' => 'google',
+                default => null
+            };
+            if (
+                !isset(self::HARNESSES[$harness]) ||
+                ($fixedProvider !== null && $provider !== $fixedProvider) ||
+                ($harness === 'opencode' && !isset(ai_opencode::PROVIDER_KEY_VARIABLES[$provider])) ||
+                $provider === '' ||
+                preg_match('/[\s\/]/', $provider) ||
+                ($model !== null && trim($model) === '')
+            ) {
+                return false;
+            }
+            $harnessProvider = $provider;
+            if ($fixedProvider === null && $model !== null) {
+                $model = $provider . '/' . $model;
+            }
+            $provider = $harness;
+        }
+        return true;
+    }
+
     public static function getProviders(): array
     {
         $data = [];
@@ -281,6 +324,7 @@ abstract class aihelper
             // Listing a local server must not load a model into GPU memory.
             $providers__value = new $providerClass(model: '');
             $data[] = [
+                'harness' => $providers__value->harness,
                 'provider' => $providers__value->provider,
                 'title' => $providers__value->title,
                 'name' => $providers__value->name,
@@ -557,8 +601,14 @@ abstract class aihelper
         bool $cli_native_memory = true,
         ?callable $abort_callback = null,
         ?string $cli_session_home = null,
-        ?string $cli_auth_home = null
+        ?string $cli_auth_home = null,
+        ?string $harness_provider = null
     ) {
+        if ($this->is_harness) {
+            $this->harness = $this->name;
+            $this->harness_provider = $harness_provider;
+            $this->provider = $harness_provider ?? $this->provider;
+        }
         $this->workdir = $cli_workdir ?? $this->workdir;
         $this->ssh_host = $cli_ssh_host ?? $this->ssh_host;
         $this->ssh_user = $cli_ssh_user ?? $this->ssh_user;
@@ -6928,6 +6978,8 @@ abstract class aihelper
         $scope = [
             static::class,
             $this->name,
+            $this->harness,
+            $this->harness_provider,
             $this->url,
             $this->api_key,
             $this->cli_auth_home,
@@ -17821,6 +17873,17 @@ trait ProfileModelCatalog
         if ($this instanceof ai_antigravity) {
             $this->modelLabels = array_column($models, 'native_label', 'name');
         }
+        if ($this->harness_provider !== null && $this instanceof ai_bridge_harness) {
+            $models = array_values(
+                array_filter(
+                    $models,
+                    fn(array $model): bool => str_starts_with($model['name'], $this->harness_provider . '/')
+                )
+            );
+            if ($models !== [] && !in_array(true, array_column($models, 'default'), strict: true)) {
+                $models[0]['default'] = true;
+            }
+        }
         if ($this instanceof ai_antigravity) {
             $catalogs = [];
             foreach ($models as $index => $model) {
@@ -18105,7 +18168,7 @@ abstract class ai_bridge_harness extends ai_harness
 
 class ai_opencode extends ai_bridge_harness
 {
-    private const PROVIDER_KEY_VARIABLES = [
+    protected const PROVIDER_KEY_VARIABLES = [
         'opencode-go' => 'OPENCODE_API_KEY',
         'synthetic' => 'SYNTHETIC_API_KEY',
         'openrouter' => 'OPENROUTER_API_KEY'
@@ -18802,6 +18865,7 @@ class ai_opencode extends ai_bridge_harness
             [$provider, $name] = array_pad(explode('/', $id, limit: 2), length: 2, value: '');
             if (
                 !isset($providers[$provider]) ||
+                ($this->harness_provider !== null && $this->harness_provider !== $provider) ||
                 $name === '' ||
                 preg_match('/\s/', $name) === 1
             ) {
@@ -18825,7 +18889,7 @@ class ai_opencode extends ai_bridge_harness
             if ($default === null || !isset($models[$default])) {
                 $default = array_key_first($models);
             }
-            if ($existing !== []) {
+            if ($existing !== [] && ($this->harness_provider === null || !isset($models[$snapshot['default'] ?? '']))) {
                 $default = isset($models['opencode-go/kimi-k3']) ? 'opencode-go/kimi-k3' : reset($existing);
             }
             $models[$default]['default'] = true;
@@ -19466,6 +19530,9 @@ class ai_opencode extends ai_bridge_harness
     protected function buildArgs(): array
     {
         $model = null;
+        if ($this->harness_provider !== null && $this->model === null) {
+            throw new \RuntimeException('OpenCode: no model available for the selected provider.');
+        }
         if ($this->model !== null) {
             [$provider, $modelId] = array_pad(explode('/', $this->model, limit: 2), length: 2, value: '');
             if ($provider === '' || $modelId === '') {
