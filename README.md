@@ -8,7 +8,7 @@
 
 # 🤖 aihelper 🤖
 
-aihelper provides one PHP interface for AI providers and native agents.
+aihelper provides one php interface for ai providers and native agents.
 
 ## installation
 
@@ -143,11 +143,11 @@ aihelper::callMcpTool(
 // ['jsonrpc' => '2.0', 'id' => 123, 'result' => ['content' => [['type' => 'text', 'text' => '...']]]]
 ```
 
-Set `ARTIFICIAL_ANALYSIS_API_KEY` to include benchmarks. Credit [Artificial Analysis](https://artificialanalysis.ai/) when displaying them.
+set `ARTIFICIAL_ANALYSIS_API_KEY` to include benchmarks. credit [artificial analysis](https://artificialanalysis.ai/) when displaying them.
 
 ### typesafe / jev evaluations
 
-Use [TypeSafe](https://docs.typesafe.ai/introduction) with `evaluate()` instead of `ask()`. Each question needs a unique key.
+use [typesafe](https://docs.typesafe.ai/introduction) with `evaluate()` instead of `ask()`. each question needs a unique key.
 
 ```php
 use vielhuber\aihelper\aihelper;
@@ -204,7 +204,7 @@ $urgency = $answers->urgency->score;
 $refund = $answers->refund->noul;
 ```
 
-Scores start at zero. A `noul` is a probability, not a boolean. Optional criteria:
+scores start at zero. a `noul` is a probability, not a boolean. optional criteria:
 
 ```php
 'criteria' => [
@@ -213,13 +213,13 @@ Scores start at zero. A `noul` is a probability, not a boolean. Optional criteri
 ]
 ```
 
-Offline tests:
+offline tests:
 
 ```sh
 ./vendor/bin/phpunit --filter test__typesafe_
 ```
 
-Paid live tests (requires `TYPESAFE_API_KEY`):
+paid live tests (require `TYPESAFE_API_KEY`):
 
 ```sh
 ./vendor/bin/phpunit --filter test__ai_typesafe
@@ -268,16 +268,16 @@ never replay a prompt after uncertain delivery. of the `setInputCallback()` rece
 
 ### opencode automations
 
-Restore the last saved state for the same owner and profile:
+restore the last saved state for the same owner and profile:
 
 ```php
 $opencode->setOpenCodeAutomationHistoryState($savedHistoryState); // ?array; null for the first read
 $result = $opencode->ask($prompt);
 ```
 
-Save `native_automation_history` turns and state together. Keep automation replies separate from foreground output.
+save `native_automation_history` turns and state together. keep automation replies separate from foreground output.
 
-For offline history, start at zero and persist the returned cursor. Never advance on `null`:
+for offline history, start at zero and save the returned cursor. never advance on `null`:
 
 ```php
 $history = aihelper::getOpenCodeAutomationTurns(
@@ -287,7 +287,7 @@ $history = aihelper::getOpenCodeAutomationTurns(
 );
 ```
 
-Remote reads require a verified host, `sqlite3` and `realpath`:
+remote reads require a verified host, `sqlite3` and `realpath`:
 
 ```php
 $history = aihelper::getOpenCodeAutomationTurns(
@@ -303,7 +303,7 @@ $history = aihelper::getOpenCodeAutomationTurns(
 );
 ```
 
-For default storage, use the authorized `native_context` directory:
+for default storage, use the authorized `native_context` directory:
 
 ```php
 $history = aihelper::getOpenCodeAutomationTurns(
@@ -320,7 +320,7 @@ $history = aihelper::getOpenCodeAutomationTurns(
 );
 ```
 
-Timers need a running server. For approved one-shot text prompts only, use a separate Linux worker and an unused private profile without tools:
+timers require a running server. for approved one-shot text prompts only, use a separate linux worker and an unused private profile without tools:
 
 ```php
 $result = aihelper::runOpenCodePromptAutomations(
@@ -337,7 +337,7 @@ $result = aihelper::runOpenCodePromptAutomations(
 
 ### sessions and ssh
 
-Agents resume the latest workspace session by default. Set `cli_resume_latest: false` to start fresh. Pass `getCliSessionId()` as `cli_session_id` to resume a specific session. Use `cli_session_home` for state and `cli_auth_home` for shared credentials.
+agents resume the latest workspace session by default. set `cli_resume_latest: false` to start fresh. to resume a specific session, pass the id returned by `getCliSessionId()` as `cli_session_id`. use `cli_session_home` for state and `cli_auth_home` for shared credentials.
 
 ```php
 $ai = aihelper::create(
@@ -401,7 +401,7 @@ aihelper::purgeCliApiRequestLogs(
 
 ### streaming
 
-Set `stream: true` for [server-sent events](tests/stream/index.html).
+set `stream: true` for [server-sent events](tests/stream/index.html).
 
 ```php
 $ai = aihelper::create(
@@ -419,7 +419,7 @@ $result = $ai->ask('Wer wurde 2018 Fußball-Weltmeister?');
 // $result = ['response' => 'Frankreich.', 'success' => true, 'costs' => 0.001]
 ```
 
-Append deltas by `id`. Update activities and completed reasoning in place. Keep native input separate from assistant text.
+append deltas by `id`. update activities and completed reasoning in place. keep native input separate from assistant text.
 
 ```text
 data: {"type":"text.delta","id":"text-a1","delta":"I will inspect the files.","phase":"commentary","choices":[{"delta":{"content":"I will inspect the files."}}],"seq":1}
@@ -441,7 +441,7 @@ event: native_input
 data: {"type":"native.input","id":"msg_timer","harness":"opencode","source":"automation","session_id":"ses_a","automation_id":"aut_a","automation_name":"Check status","text":"Check the status.","scope":"shared_turn","delivered_at":1790000000000,"native_event_id":"evt_a","seq":7}
 ```
 
-If Apache buffers the stream, disable gzip and flush FastCGI packets for SSE:
+if apache buffers the stream, disable gzip and flush fastcgi packets for sse:
 
 **before**
 
@@ -478,7 +478,7 @@ If Apache buffers the stream, disable gzip and flush FastCGI packets for SSE:
 
 ### aborting a request
 
-Return `true` from `abort_callback` to stop. Check `aborted` in the result.
+return `true` from `abort_callback` to stop the request. check `aborted` in the result.
 
 ```php
 $ai = aihelper::create(
