@@ -152,8 +152,8 @@ async function request(path, method = 'GET', body, signal = AbortSignal.timeout(
     });
 }
 
-async function read(path) {
-    let response = await request(path);
+async function read(path, signal) {
+    let response = await request(path, 'GET', undefined, signal);
     if (response.status === 404) return null;
     if (!response.ok) throw new Error('OpenCode status is unavailable.');
     return await response.json();
@@ -695,7 +695,24 @@ async function isolatedPromptRuntime() {
 async function prepareWebSearch() {
     let directory = new URLSearchParams({ 'location[directory]': process.cwd() });
     let configPath = `/api/config?${directory}`;
-    let config = await read(configPath);
+
+    async function readProjectConfig() {
+        // The first config request boots project services on each private server.
+        let seconds = 15;
+        let timeout = AbortSignal.timeout(seconds * 1000);
+        try {
+            return await read(configPath, AbortSignal.any([timeout, events.signal]));
+        } catch (error) {
+            if (stopping) throw error;
+            let reason = timeout.aborted ? `timed out after ${seconds} seconds` : 'failed';
+            fail('opencode.startup', `OpenCode project initialization ${reason}; no prompt was submitted.`, {
+                phase: 'startup'
+            });
+            throw error;
+        }
+    }
+
+    let config = await readProjectConfig();
     let choice = config?.findLast(entry => entry.info?.websearch !== undefined)?.info.websearch;
 
     async function configured(provider) {
@@ -730,7 +747,7 @@ async function prepareWebSearch() {
     await shutdownServer();
     if (stopping) return;
     await startServer();
-    config = await read(configPath);
+    config = await readProjectConfig();
     if (
         config?.findLast(entry => entry.info?.websearch !== undefined)?.info.websearch !== false ||
         !(await configured())
@@ -1415,6 +1432,7 @@ function steer({ text, steering_id: id }) {
 function stop() {
     if (finished || stopTask) return stopTask;
     stopping = true;
+    if (!submitting) events.abort();
     stopTask = (async () => {
         await submissions;
         if (!path || !submitting) return;
