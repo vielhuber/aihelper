@@ -717,19 +717,33 @@ async function prepareWebSearch() {
 
     async function configured(provider) {
         // Server readiness precedes application of its web search policy and settings.
-        for (let delay of [0, 150, 300, 600]) {
-            if (delay) await sleep(delay);
-            if (stopping) return false;
-            let plugins = await read(`/api/plugin?${directory}`).catch(() => null);
+        let seconds = 15;
+        let signal = AbortSignal.any([events.signal, AbortSignal.timeout(seconds * 1000)]);
+        async function poll(path) {
+            let attempt = AbortSignal.any([signal, AbortSignal.timeout(2500)]);
+            return read(`${path}?${directory}`, attempt).catch(() => null);
+        }
+
+        let delay = 150;
+        while (!signal.aborted) {
+            let plugins = await poll('/api/plugin');
             if (
-                !['opencode.config.policy', 'opencode.config.websearch'].every(id =>
+                ['opencode.config.policy', 'opencode.config.websearch'].every(id =>
                     plugins?.data.some(plugin => plugin.id === id && plugin.state.status === 'active')
                 )
-            )
-                continue;
-            if (!provider) return true;
-            let providers = await read(`/api/websearch/provider?${directory}`).catch(() => null);
-            if (providers?.data.some(item => item.id === provider)) return true;
+            ) {
+                if (!provider) return true;
+                let providers = await poll('/api/websearch/provider');
+                if (providers?.data.some(item => item.id === provider)) return true;
+            }
+            await sleep(delay, undefined, { signal }).catch(error => {
+                if (!signal.aborted) throw error;
+            });
+            delay = Math.min(delay * 2, 600);
+        }
+        if (!provider && !stopping) {
+            let message = `OpenCode plugin readiness timed out after ${seconds} seconds; no prompt was submitted.`;
+            fail('opencode.startup', message, { phase: 'startup' });
         }
         return false;
     }
